@@ -95,13 +95,28 @@ describe('defaultPlaywrightRoot', () => {
   })
 })
 
-const DEFAULT_MIRRORS = ['https://pd-play-x7wq3.com/poker', 'https://plk7pokerdom.com/poker']
+const DEFAULT_MIRRORS = [
+  'https://pd-play-8n5r3.com/poker',
+  'https://plk7pokerdom.com/poker',
+  'https://pd-play-x7wq3.com/poker'
+]
 
 describe('resolvePokerDomUrls', () => {
   it('uses the built-in mirrors when the variable is missing or blank', () => {
     expect(resolvePokerDomUrls(undefined)).toEqual(DEFAULT_MIRRORS)
     expect(resolvePokerDomUrls('')).toEqual(DEFAULT_MIRRORS)
     expect(resolvePokerDomUrls('  ,  ')).toEqual(DEFAULT_MIRRORS)
+  })
+
+  // Порядок — не косметика: 2026-11-24 оба старых зеркала (45.149.14.0/24) лежали
+  // одновременно (goto timeout / ERR_CONNECTION_RESET), а зеркало из другой подсети
+  // отдавало курс. Первым должно стоять то, которое пользователь подтвердил живым.
+  it('puts the newest mirror first and keeps the older ones as fallbacks', () => {
+    const urls = resolvePokerDomUrls(undefined)
+    expect(urls[0]).toBe('https://pd-play-8n5r3.com/poker')
+    expect(urls).toContain('https://plk7pokerdom.com/poker')
+    expect(urls).toContain('https://pd-play-x7wq3.com/poker')
+    expect(urls).toHaveLength(3)
   })
 
   it('parses a comma-separated list, trims it and drops duplicates', () => {

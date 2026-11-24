@@ -6,12 +6,19 @@ import { parseUsdRateFromPage } from './parse.js'
 
 /**
  * Mirrors are configurable through `POKERDOM_MIRRORS` (comma-separated). The defaults
- * hold the current mirror first and the legacy one as a fallback — a dead mirror costs
- * one navigation timeout instead of the whole refresh.
+ * hold the mirror the user confirmed live (2026-11-24) first and the older ones as
+ * fallbacks — a dead mirror costs one navigation timeout instead of the whole refresh.
+ *
+ * PokerDom rotates mirror domains, and a rotation is not instantaneous across all of
+ * them: on 2026-11-24 both 45.149.14.0/24 mirrors were unreachable at the same time
+ * (`page.goto` timeout / `ERR_CONNECTION_RESET`) while `pd-play-8n5r3.com`
+ * (185.171.229.0/24) served the rate. That is why the list keeps mirrors from
+ * different netblocks rather than two aliases of one host group.
  */
 const DEFAULT_POKERDOM_MIRRORS: readonly string[] = [
-  'https://pd-play-x7wq3.com/poker',
-  'https://plk7pokerdom.com/poker'
+  'https://pd-play-8n5r3.com/poker',
+  'https://plk7pokerdom.com/poker',
+  'https://pd-play-x7wq3.com/poker'
 ]
 const PAGE_TIMEOUT_MS = 30_000
 const TEXT_WAIT_MS = 30_000
