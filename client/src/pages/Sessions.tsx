@@ -126,6 +126,7 @@ export default function SessionsPage() {
           const dayConvertible = day.rooms.filter((r) => r.pokerProfitUsd != null).map((r) => r.pokerProfitUsd as number)
           const total = dayConvertible.length > 0 ? dayConvertible.reduce((a, b) => a + b, 0) : null
           const dayFlags = flags.filter((f) => f.date === day.date)
+          const flagByRoom = new Map(dayFlags.map((f) => [f.roomId, f]))
           const anyFlagged = dayFlags.some((f) => f.flagged)
           const tournamentDays = dayFlags.filter((f) => f.tournamentCount > 0)
           return (
@@ -133,15 +134,6 @@ export default function SessionsPage() {
               <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
                 <div className="flex items-center gap-3">
                   <span className="text-sm font-medium text-slate-100">{day.date}</span>
-                  {anyFlagged && (
-                    <button
-                      onClick={() => openTournaments(dayFlags.find((f) => f.flagged)?.roomId ?? 0, day.date)}
-                      className="flex items-center gap-1 rounded-full border border-amber-700/60 bg-amber-950/50 px-2.5 py-0.5 text-xs text-amber-300 transition hover:border-amber-600 hover:bg-amber-900/40"
-                      title="Расхождение между турнирами и дельтой баланса > 5%"
-                    >
-                      расхождение
-                    </button>
-                  )}
                   {tournamentDays.length > 0 && !anyFlagged && (
                     <button
                       onClick={() => openTournaments(tournamentDays[0]?.roomId ?? 0, day.date)}
@@ -173,7 +165,18 @@ export default function SessionsPage() {
               {day.rooms.map((r) => (
                 <div key={r.roomId} className={`${rowGridCls} text-sm border-b border-slate-800/40 last:border-0`}>
                   <div className={roomCellCls}>
-                    <span className="font-medium" style={{ color: roomColor(r.roomId) }}>{r.roomName}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium" style={{ color: roomColor(r.roomId) }}>{r.roomName}</span>
+                      {flagByRoom.get(r.roomId)?.flagged && (
+                        <button
+                          onClick={() => openTournaments(r.roomId, day.date)}
+                          className="flex items-center gap-1 rounded-full border border-amber-700/60 bg-amber-950/50 px-2.5 py-0.5 text-xs text-amber-300 transition hover:border-amber-600 hover:bg-amber-900/40"
+                          title="Расхождение между турнирами и дельтой баланса > 5%"
+                        >
+                          расхождение
+                        </button>
+                      )}
+                    </div>
                     {r.casinoUsd > 0 && (
                       <div className="mt-0.5 text-xs tabular-nums text-emerald-400/80">↳ Казино: +{formatAmount(r.casinoUsd, 'USD')}</div>
                     )}

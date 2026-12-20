@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SessionsPage from '../src/pages/Sessions'
 import type { ReconcileFlag, Room, SessionDay } from '../src/lib/types'
@@ -138,6 +138,61 @@ describe('SessionsPage: newest day on top', () => {
     expect(screen.queryByText('+$70.00')).toBeNull()
     // казино показано отдельной строкой-подписью
     expect(screen.getByText('↳ Казино: −$30.00')).toBeTruthy()
+  })
+
+  it('renders the discrepancy badge on the offending room row, not in the day header', async () => {
+    const gg: Room = { ...room, id: 2, name: 'GG Poker', color: '#fde68a' }
+    const mixedDay: SessionDay = {
+      date: '2026-12-20',
+      totalUsd: 0,
+      rooms: [
+        {
+          roomId: room.id,
+          roomName: room.name,
+          currency: 'RUB',
+          delta: 0,
+          flowInUsd: 0,
+          flowOutUsd: 0,
+          profitUsd: 0,
+          casinoUsd: 0,
+          bonusUsd: 0,
+          acknowledgedUsd: 0,
+          pokerProfitUsd: 0,
+          convertible: true
+        },
+        {
+          roomId: gg.id,
+          roomName: gg.name,
+          currency: 'USD',
+          delta: 50_00,
+          flowInUsd: 0,
+          flowOutUsd: 0,
+          profitUsd: 50_00,
+          casinoUsd: 0,
+          bonusUsd: 0,
+          acknowledgedUsd: 0,
+          pokerProfitUsd: 50_00,
+          convertible: true
+        }
+      ]
+    }
+    mocks.roomsList.mockResolvedValue([room, gg])
+    mocks.sessionsList.mockResolvedValue([mixedDay])
+    mocks.reconcileSummary.mockResolvedValue([
+      { date: '2026-12-20', roomId: room.id, roomName: room.name, tournamentCount: 2, flagged: false, acknowledged: false, remainderUsd: 0 },
+      { date: '2026-12-20', roomId: gg.id, roomName: gg.name, tournamentCount: 3, flagged: true, acknowledged: false, remainderUsd: 50_00 }
+    ] satisfies ReconcileFlag[])
+    render(<SessionsPage />)
+
+    await waitFor(() => expect(renderedDates()).toEqual(['2026-12-20']))
+    const badges = screen.getAllByRole('button', { name: 'расхождение' })
+    expect(badges).toHaveLength(1)
+    expect(badges[0]!.getAttribute('title')).toBe('Расхождение между турнирами и дельтой баланса > 5%')
+
+    const cleanRow = screen.getByText('PokerDom').closest('[class*="grid-cols-12"]') as HTMLElement
+    expect(within(cleanRow).queryByRole('button', { name: 'расхождение' })).toBeNull()
+    const problemRow = screen.getByText('GG Poker').closest('[class*="grid-cols-12"]') as HTMLElement
+    expect(within(problemRow).getByRole('button', { name: 'расхождение' })).toBeTruthy()
   })
 
   it('keeps an accepted residual out of the profit and explains it separately', async () => {
