@@ -144,25 +144,66 @@ export interface ReconcileSpan {
   to: string
 }
 
-export function reconcileSpan(roomId: number, date: string): ReconcileSpan {
+function lastManualDateBefore(roomId: number, date: string): string | null {
+  const row = getDb()
+    .prepare("SELECT MAX(date) AS date FROM balance_entries WHERE room_id = ? AND date < ? AND source = 'manual'")
+    .get(roomId, date) as { date: string | null }
+  return row.date
+}
+
+/**
+ * A hidden bonus-only day may anchor the next session (its auto entry already
+ * carries the credit), but only when nothing gamed between the last manual
+ * snapshot and that bonus — otherwise the bonus day would slice a real
+ * tournament/casino span in half. Draft rows count as gaming for previews.
+ */
+function bonusAnchorBefore(roomId: number, date: string, draftDates: readonly string[]): string | null {
+  const db = getDb()
+  const bonuses = db
+    .prepare("SELECT DISTINCT date FROM transactions WHERE room_id = ? AND type = 'bonus' AND date < ? ORDER BY date DESC")
+    .all(roomId, date) as unknown as { date: string }[]
+  const sameDayGaming = db.prepare(
+    `SELECT 1 FROM tournaments WHERE room_id = ? AND date = ?
+     UNION ALL
+     SELECT 1 FROM transactions WHERE room_id = ? AND date = ? AND type = 'casino'
+     LIMIT 1`
+  )
+  const gamingBetween = db.prepare(
+    `SELECT 1 FROM tournaments WHERE room_id = ? AND date > ? AND date < ?
+     UNION ALL
+     SELECT 1 FROM transactions WHERE room_id = ? AND type = 'casino' AND date > ? AND date < ?
+     LIMIT 1`
+  )
+  for (const { date: bonusDate } of bonuses) {
+    if (draftDates.includes(bonusDate)) continue
+    if (sameDayGaming.get(roomId, bonusDate, roomId, bonusDate)) continue
+    const manual = lastManualDateBefore(roomId, bonusDate)
+    const start = manual ?? ''
+    if (gamingBetween.get(roomId, start, bonusDate, roomId, start, bonusDate)) continue
+    if (draftDates.some((d) => d < bonusDate && (manual === null || d > manual))) continue
+    return bonusDate
+  }
+  return null
+}
+
+export function reconcileSpan(roomId: number, date: string, draftDates: readonly string[] = []): ReconcileSpan {
   const prev = getBalanceBefore(roomId, date)
-  if (!prev || prev.source === 'manual') return { active: false, from: prev?.date ?? null, to: date }
-  // A hidden bonus-only day is a real checkpoint: its auto entry already
-  // carries the credit, so the next session measures from it and does not
-  // resurrect the bonus inside its own window.
-  const anchor = getDb()
-    .prepare(
-      `SELECT MAX(date) AS date FROM (
-         SELECT date FROM balance_entries WHERE room_id = ? AND date < ? AND source = 'manual'
-         UNION ALL
-         SELECT t.date FROM transactions t
-         WHERE t.room_id = ? AND t.type = 'bonus' AND t.date < ?
-           AND NOT EXISTS (SELECT 1 FROM tournaments tr WHERE tr.room_id = t.room_id AND tr.date = t.date)
-           AND NOT EXISTS (SELECT 1 FROM transactions c WHERE c.room_id = t.room_id AND c.date = t.date AND c.type = 'casino')
-       )`
-    )
-    .get(roomId, date, roomId, date) as { date: string | null }
-  return { active: true, from: anchor.date ?? null, to: date }
+  if (!prev || prev.source === 'manual') {
+    const anchorFrom = prev?.date ?? null
+    // An unsaved draft tournament strictly between the last manual anchor and
+    // the measured day will create an auto entry on save; the preview must
+    // already see the same multi-day window the save will measure.
+    const draftInside = draftDates.some((d) => d < date && (anchorFrom === null || d > anchorFrom))
+    return { active: draftInside, from: anchorFrom, to: date }
+  }
+  const manualDate = lastManualDateBefore(roomId, date)
+  const bonusDate = bonusAnchorBefore(roomId, date, draftDates)
+  const from =
+    [manualDate, bonusDate]
+      .filter((d): d is string => d !== null)
+      .sort()
+      .at(-1) ?? null
+  return { active: true, from, to: date }
 }
 
 /** The balance anchor a multi-day span is measured from (null before the first snapshot). */

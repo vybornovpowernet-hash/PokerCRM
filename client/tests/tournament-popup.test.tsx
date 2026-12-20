@@ -361,6 +361,25 @@ describe('TournamentPopup — списание остатка с причино�
     expect(mocks.save).toHaveBeenCalledWith(1, '2026-09-16', [], [], [])
   })
 
+  it('shows the multi-day reconcile window dates in the preview card', async () => {
+    const windowed = {
+      ...closed,
+      date: '2026-12-20',
+      multiDay: true,
+      spanFrom: '2026-12-19',
+      spanTo: '2026-12-20',
+      tournamentProfitUsd: 1755
+    }
+    mocks.list.mockResolvedValue([])
+    mocks.preview.mockResolvedValue({ reconcile: windowed, wouldReanchor: null })
+    const user = userEvent.setup()
+    renderPopup(pokerdom, '2026-12-20')
+
+    await user.click(screen.getByRole('button', { name: 'Проверить' }))
+
+    expect(await screen.findByText(/Сверка по многодневному окну: 2026-12-19 → 2026-12-20/)).toBeTruthy()
+  })
+
   it('explains why there is nothing to compare when the balance is only interpolated', async () => {
     // the server withholds the comparison on a day whose balance is 'auto' —
     // the popup must not dress that up as a green "сходится"

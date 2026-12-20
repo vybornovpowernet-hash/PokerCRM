@@ -6,7 +6,8 @@ import { getBalance, getBalanceBefore, listForDate, upsertBalance, recomputeRoom
 import { recordCasinoPnl } from './funds.js'
 import type { WriteoffReason } from './funds.js'
 import { anchorBalanceAt, reconcileSpan, windowFacts } from './sessions.js'
-import type { WindowFacts } from './sessions.js'
+import type { ReconcileSpan, WindowFacts } from './sessions.js'
+import type { TournamentProfitRow } from './tournamentProfit.js'
 import { convertCross, withRateCache } from './rates/convert.js'
 import { pendingImportPairs, reconcilePendingImports, clearPendingImport } from './pending.js'
 import { deleteAck, saveAck, validateAckNote } from './reconcileAcks.js'
@@ -415,10 +416,51 @@ function reanchorTarget(roomId: number, batchDates: string[]): { from: string; t
   return { from, to: target }
 }
 
+function previewWindowRows(
+  roomId: number,
+  span: ReconcileSpan,
+  date: string,
+  modalDate: string,
+  deduped: TournamentRow[],
+  cleaned: TournamentRow[]
+): TournamentProfitRow[] {
+  const existing = (
+    span.active
+      ? span.from === null
+        ? (getDb()
+            .prepare('SELECT tournament_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND date <= ? ORDER BY date, id')
+            .all(roomId, date) as unknown as { tournament_id: number | null; date: string; buyin: number; result: number; currency: string }[])
+        : (getDb()
+            .prepare(
+              'SELECT tournament_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND date > ? AND date <= ? ORDER BY date, id'
+            )
+            .all(roomId, span.from, date) as unknown as { tournament_id: number | null; date: string; buyin: number; result: number; currency: string }[])
+      : (getDb()
+          .prepare('SELECT tournament_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND date = ? ORDER BY date, id')
+          .all(roomId, date) as unknown as { tournament_id: number | null; date: string; buyin: number; result: number; currency: string }[])
+  )
+  const draftIds = new Set(deduped.map((r) => r.tournamentId as number))
+  const rows: TournamentProfitRow[] = existing
+    .filter((r) => !(r.tournament_id === null && r.date === modalDate) && !(r.tournament_id !== null && draftIds.has(r.tournament_id)))
+    .map((r) => ({ roomId, date: r.date, buyin: r.buyin, result: r.result, currency: r.currency }))
+  for (const r of [...cleaned, ...deduped]) {
+    const inside = span.active
+      ? span.from === null
+        ? r.date <= date
+        : r.date > span.from && r.date <= date
+      : r.date === date
+    if (inside) rows.push({ roomId, date: r.date, buyin: r.buyin, result: r.result, currency: r.currency })
+  }
+  return rows
+}
+
 /**
  * Compute the discrepancy for unsaved draft lines — used by the "Проверить" button.
- * Imported rows are included only for the very day being reconciled (their own
- * start date comes from the report file).
+ * The window `(A, M]` activates both when the DB already has an interpolated
+ * entry before `M` and when the draft imports contain a tournament strictly
+ * between the previous anchor `A` and `M`. Existing rows inside the window are
+ * merged with the draft batch: manual lines replace the modal day's manual rows,
+ * imported rows upsert by id; nothing is persisted.
  *
  * The preview models the save's re-anchor as well: a batch that would pull the
  * room's misplaced manual balance onto its own last day (see `reanchorTarget`)
@@ -447,18 +489,16 @@ export function previewDayReconcile(
   if (wouldReanchor) {
     const to = wouldReanchor.to
     const manual = getBalance(roomId, wouldReanchor.from)
-    // After the move the snapshot sits on `to`; the span it measures is the one
-    // the old manual day measures today, with its end extended to `to`.
-    const span = { ...reconcileSpan(roomId, wouldReanchor.from), to }
-    const rows = [...deduped.filter((r) => r.date <= to), ...cleaned.filter((r) => r.date <= to)]
+    const span = reconcileSpan(roomId, to, batchDates)
+    const rows = previewWindowRows(roomId, span, to, date, deduped, cleaned)
     const facts = windowFacts(roomId, to, { span, entry: manual ? { ...manual, date: to } : null, rows })
     return { reconcile: reconcileFromFacts(room, to, facts), wouldReanchor }
   }
 
-  // Imported rows keep their own start dates — the preview must see the whole
-  // window the future manual balance will measure, not just the modal day.
-  const rows = [...deduped, ...cleaned]
-  return { reconcile: computeReconcile(roomId, date, rows), wouldReanchor: null }
+  const span = reconcileSpan(roomId, date, deduped.map((r) => r.date))
+  const rows = previewWindowRows(roomId, span, date, date, deduped, cleaned)
+  const facts = windowFacts(roomId, date, { span, rows })
+  return { reconcile: reconcileFromFacts(room, date, facts), wouldReanchor: null }
 }
 
 /**
@@ -543,14 +583,14 @@ function reviseSystemWriteoffs(roomId: number, dates: string[]): void {
        (id, room_id, type, amount, fee, currency, direction, counterpart, destination_room_id, date, comment, created_at, writeoff, writeoff_reason, dest_amount)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
-  const restoreRow = (row: Snapshot, amount = row.amount, direction = row.direction) =>
+  const restoreRow = (row: Snapshot, amount = row.amount, direction = row.direction, currency = row.currency) =>
     restore.run(
       row.id,
       row.room_id,
       row.type,
       amount,
       row.fee,
-      row.currency,
+      currency,
       direction,
       row.counterpart,
       row.destination_room_id,
@@ -587,8 +627,31 @@ function reviseSystemWriteoffs(roomId: number, dates: string[]): void {
       if (remainder === null) for (const row of rows) restoreRow(row)
       continue
     }
-    restoreRow(rows[0]!, remainder, remainder < 0 ? 'out' : 'in')
+    // The system row stores remainderUsd, so a legacy/malformed row in the
+    // room currency is rewritten in USD rather than relabelling cents.
+    restoreRow(rows[0]!, remainder, remainder < 0 ? 'out' : 'in', 'USD')
   }
+}
+
+/**
+ * Changed days can sit behind a later manual snapshot that already carries a
+ * system write-off. The nearest manual day after a changed date closes the
+ * window `(anchor, manual]` that includes it — that is where the stale row
+ * lives when the retro-import lands on an intermediate auto day.
+ */
+function writeoffDatesAfter(roomId: number, dates: string[]): string[] {
+  const db = getDb()
+  const nextManual = db.prepare(
+    "SELECT date FROM balance_entries WHERE room_id = ? AND source = 'manual' AND date > ? ORDER BY date LIMIT 1"
+  )
+  const extra = new Set<string>()
+  for (const changed of dates) {
+    const manual = nextManual.get(roomId, changed) as { date: string } | undefined
+    if (!manual) continue
+    const span = reconcileSpan(roomId, manual.date)
+    if (span.active && (span.from === null || changed > span.from)) extra.add(manual.date)
+  }
+  return [...extra]
 }
 
 export function saveDayBatch(
@@ -662,7 +725,8 @@ export function saveDayBatch(
       if (cleaned.length > 0) batchDates.push(modalDate)
       reanchored = reanchorBalanceToBatch(roomId, batchDates, options.writeoff ? modalDate : undefined)
     }
-    const revisedDates = [...affectedDates, ...(reanchored ? [reanchored.to] : [])]
+    const changedDates = [...new Set([...affectedDates, ...(reanchored ? [reanchored.to] : [])])]
+    const revisedDates = [...changedDates, ...writeoffDatesAfter(roomId, changedDates)]
     reviseSystemWriteoffs(roomId, revisedDates)
     if (options.writeoff) {
       const reason = options.writeoffReason ?? 'casino'

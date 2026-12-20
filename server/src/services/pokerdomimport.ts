@@ -91,15 +91,10 @@ function reportDayKey(month: number, day: number, today: string, previousKey: st
   let bestGap = Number.POSITIVE_INFINITY
   for (const candidate of [key(prevYear - 1), key(prevYear), key(prevYear + 1)]) {
     if (!isValidDayKey(candidate)) continue
-    const gap = stamp(candidate) - prevStamp
-    if (gap >= 0 && gap < bestGap) {
-      best = candidate
-      bestGap = gap
-    }
-  }
-  if (best !== null) return best
-  for (const candidate of [key(prevYear - 1), key(prevYear), key(prevYear + 1)]) {
-    if (!isValidDayKey(candidate)) continue
+    // Nearest date by absolute distance: reports may be chronological or
+    // reverse chronological (20 дек. → 19 дек., 01 янв. → 31 дек.) and the
+    // previous block is the anchor. The first-block rollback against `today`
+    // still keeps the sequence from jumping far into the future.
     const gap = Math.abs(stamp(candidate) - prevStamp)
     if (gap < bestGap) {
       best = candidate

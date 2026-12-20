@@ -278,6 +278,21 @@ describe('report year resolution (report dates carry no year)', () => {
     expect(failed).toEqual([])
     expect(tournaments.map((t) => t.date)).toEqual(['2026-12-31', '2027-01-01'])
   })
+
+  it('keeps reverse chronological blocks in the same year (20 дек. → 19 дек.)', () => {
+    const DAY20 = ['20 дек., 20:00', 'Поздний 10 000 р.', 'БЛ Холдем', '100 р.', '100 р.\t5\t500 р.'].join('\n')
+    const DAY19 = ['19 дек., 19:00', 'Ранний 10 000 р.', 'БЛ Холдем', '100 р.', '100 р.\t5\t500 р.'].join('\n')
+    const { tournaments, failed } = parsePokerDomText([DAY20, '', DAY19].join('\n'), 'RUB', 0, '2027-01-05')
+    expect(failed).toEqual([])
+    expect(tournaments.map((t) => t.date)).toEqual(['2026-12-20', '2026-12-19'])
+  })
+
+  it('rolls a reverse New Year block back instead of forward (01 янв. → 31 дек.)', () => {
+    const text = [JANUARY, '', DECEMBER].join('\n')
+    const { tournaments, failed } = parsePokerDomText(text, 'RUB', 0, '2027-01-05')
+    expect(failed).toEqual([])
+    expect(tournaments.map((t) => t.date)).toEqual(['2027-01-01', '2026-12-31'])
+  })
 })
 
 describe('date validation and time extraction', () => {

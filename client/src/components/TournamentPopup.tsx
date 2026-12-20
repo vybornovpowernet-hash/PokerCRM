@@ -636,6 +636,11 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
 
         {reconcile && (
           <div className={`space-y-3 rounded-xl border p-4 ${reconcile.flagged ? 'border-amber-800 bg-amber-950/30' : reconcile.acknowledged ? 'border-slate-700 bg-slate-900/40' : 'border-emerald-900 bg-emerald-950/30'}`}>
+            {reconcile.multiDay && (
+              <p className="text-xs text-slate-300">
+                Сверка по многодневному окну: {reconcile.spanFrom ?? 'начало'} → {reconcile.spanTo ?? reconcile.date}
+              </p>
+            )}
             {wouldReanchor && (
               <p className="text-xs text-slate-400">
                 Баланс {wouldReanchor.from} будет привязан к {wouldReanchor.to} при сохранении — сверка выполняется на этот день.

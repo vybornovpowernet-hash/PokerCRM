@@ -2,8 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { getDb, initDb, resetDbForTests, setDbForTests } from '../src/db.js'
 import { createRoom } from '../src/services/rooms.js'
 import { recomputeRoomBalances, upsertBalance } from '../src/services/balances.js'
+import { createTransaction } from '../src/services/funds.js'
 import { upsertRate } from '../src/services/rates/storage.js'
-import { replaceDayTournaments, reconcileDay, saveDayBatch, writeoffRemainder } from '../src/services/tournaments.js'
+import {
+  previewDayReconcile,
+  replaceDayTournaments,
+  reconcileDay,
+  saveDayBatch,
+  writeoffRemainder
+} from '../src/services/tournaments.js'
 import { sessionsInRange } from '../src/services/sessions.js'
 import type { TournamentImportInput } from '../src/services/tournaments.js'
 
@@ -116,5 +123,72 @@ describe('многодневная сверка (A, M] при пропущенн
 
     expect(casinoRows()).toHaveLength(0)
     expect(reconcileDay(room, D3).remainderUsd).toBe(0)
+  })
+
+  it('preview включает черновые турниры промежуточного дня без auto-записи баланса', () => {
+    const D0 = '2026-09-09'
+    upsertBalance(room, D0, 0, 'RUB')
+    upsertBalance(room, D2, 3000_00, 'RUB')
+
+    const { reconcile } = previewDayReconcile(room, D2, [], [
+      imported(800_001, D1, 1500_00),
+      imported(800_002, D2, 2500_00)
+    ])
+
+    // D1 +1000 RUB, D2 +2000 RUB, оба @80 RUB/USD = 3750 центов
+    expect(reconcile.tournamentProfitUsd).toBe(3750)
+    expect(reconcile.multiDay).toBe(true)
+    expect(reconcile.spanFrom).toBe(D0)
+    expect(reconcile.spanTo).toBe(D2)
+    expect(reconcile.remainderUsd).toBe(0)
+    expect(reconcile.flagged).toBe(false)
+  })
+
+  it('бонус-онли день после турниров не обрезает окно ручного баланса', () => {
+    const D0 = '2026-09-09'
+    upsertRate(D0, 'USD', 'RUB', 90 * 10_000, 'pokerdom')
+    upsertBalance(room, D0, 0, 'RUB')
+    replaceDayTournaments(room, D1, [{ buyin: 500_00, result: 1500_00, currency: 'RUB' }])
+    createTransaction({ roomId: room, type: 'bonus', amount: 500_00, currency: 'RUB', date: D2 })
+    upsertBalance(room, D3, 1500_00, 'RUB')
+    recomputeRoomBalances(room)
+
+    const final = reconcileDay(room, D3)
+    expect(final.spanFrom).toBe(D0)
+    expect(final.multiDay).toBe(true)
+    expect(final.tournamentProfitUsd).toBe(1000)
+    expect(final.bonusUsd).toBe(500)
+    expect(final.remainderUsd).toBe(0)
+    expect(final.flagged).toBe(false)
+  })
+
+  it('ревизует системную строку более позднего ручного дня при ретро-импорте на auto-день и держит её в USD', () => {
+    const D0 = '2026-09-09'
+    upsertBalance(room, D0, 0, 'RUB')
+    upsertBalance(room, D3, 4000_00, 'RUB')
+    recomputeRoomBalances(room)
+    saveDayBatch(
+      room,
+      D3,
+      [],
+      [imported(810_001, D1, 1500_00), imported(810_002, D2, 2500_00)],
+      [],
+      { writeoff: true, writeoffReason: 'casino' }
+    )
+    const [original] = casinoRows()
+    expect(original).toMatchObject({ amount: 1000, date: D3, writeoff: 1 })
+    // simulate a legacy/malformed system row in the room currency: revision must
+    // rewrite it as USD because it stores the USD remainder
+    getDb().prepare('UPDATE transactions SET currency = ? WHERE id = ?').run('RUB', original!.id)
+
+    saveDayBatch(room, D1, [], [imported(810_003, D1, 800_00)])
+
+    const rows = casinoRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ id: original!.id, amount: 700, date: D3, writeoff: 1 })
+    const currency = getDb().prepare('SELECT currency FROM transactions WHERE id = ?').get(original!.id) as { currency: string }
+    expect(currency.currency).toBe('USD')
+    expect(reconcileDay(room, D3).remainderUsd).toBe(0)
+    expect(reconcileDay(room, D3).flagged).toBe(false)
   })
 })

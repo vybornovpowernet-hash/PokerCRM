@@ -484,6 +484,10 @@ export interface DayReconcile {
   date: string
   roomId: number
   roomName: string
+  /** Окно `(spanFrom, spanTo]`, если ручной баланс покрывает пропущенные дни. */
+  spanFrom?: string | null
+  spanTo?: string
+  multiDay?: boolean
   sessionProfitUsd: number | null
   tournamentProfitUsd: number
   casinoUsd: number
