@@ -43,38 +43,15 @@ function latestVersion(): number {
 }
 
 /**
- * Откат на одну миграцию назад = схема v33. С v34 «последняя миграция» больше не
- * добавляет столбец (она пересобирает таблицу ради CHECK типа), поэтому
- * DROP COLUMN больше не подходит: восстанавливаем `transactions` определением v33
- * и понижает user_version. Без отката схемы понижение версии упало бы
- * duplicate column name при повторном прогоне миграций.
+ * Откат на одну миграцию назад = схема v34: у `balance_entries` ещё нет
+ * `reconcile_mode` (v35 пересобирает таблицу ради новой колонки и CHECK).
+ * Снимаем колонку и понижает user_version, иначе повторный прогон v35 упал бы
+ * на пересборке/дубле.
  */
 function downgradeToPreviousVersion(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE transactions_v33 (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-      type TEXT NOT NULL CHECK (type IN ('deposit', 'withdraw', 'transfer', 'casino')),
-      amount INTEGER NOT NULL CHECK ((type = 'casino' AND amount <> 0) OR (type <> 'casino' AND amount > 0)),
-      fee INTEGER NOT NULL DEFAULT 0 CHECK (fee >= 0),
-      currency TEXT NOT NULL,
-      direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
-      counterpart TEXT,
-      destination_room_id INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
-      date TEXT NOT NULL,
-      comment TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      writeoff INTEGER NOT NULL DEFAULT 0,
-      writeoff_reason TEXT,
-      dest_amount INTEGER,
-      CHECK (type <> 'casino' OR fee = 0)
-    );
-    INSERT INTO transactions_v33 (id, room_id, type, amount, fee, currency, direction, counterpart, destination_room_id, date, comment, created_at, writeoff, writeoff_reason, dest_amount)
-      SELECT id, room_id, type, amount, fee, currency, direction, counterpart, destination_room_id, date, comment, created_at, writeoff, writeoff_reason, dest_amount FROM transactions;
-    DROP TABLE transactions;
-    ALTER TABLE transactions_v33 RENAME TO transactions;
-    CREATE INDEX idx_transactions_room_date ON transactions(room_id, date);
-    CREATE INDEX idx_transactions_destination ON transactions(destination_room_id);
+    ALTER TABLE balance_entries DROP COLUMN reconcile_mode;
+    DELETE FROM settings WHERE key = 'reconcile_mode_backfill_pending';
   `)
 }
 
@@ -124,16 +101,14 @@ function columnsOf(path: string, table: string): string[] {
   }
 }
 
-/**
- * Отличает схему v34 от v33: CHECK типа разрешает строку 'bonus' или нет. v34
- * не добавляет колонок, поэтому список столбцов о ней не скажет ничего —
- * смотреть надо текст ограничения.
- */
-function typeCheckAllowsBonus(path: string): boolean {
+/** Отличает схему v35 от v34: наличие колонки `balance_entries.reconcile_mode`. */
+function hasReconcileMode(path: string): boolean {
   const db = new DatabaseSync(path, { readOnly: true })
   try {
-    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transactions'").get() as { sql: string }
-    return row.sql.includes("'bonus'")
+    return db
+      .prepare('PRAGMA table_info(balance_entries)')
+      .all()
+      .some((r) => (r as { name: string }).name === 'reconcile_mode')
   } finally {
     db.close()
   }
@@ -177,9 +152,9 @@ describe('premigration snapshot', () => {
     const snapshot = join(snapshotDir(dbPath), files[0])
     expect(markerRows(snapshot)).toBe(1)
     expect(readVersion(snapshot)).toBe(LATEST - 1)
-    // снимок снят ДО v34: его CHECK типа про бонус ничего не знает
-    expect(typeCheckAllowsBonus(snapshot)).toBe(false)
-    expect(typeCheckAllowsBonus(dbPath)).toBe(true)
+    // снимок снят ДО v35: колонки reconcile_mode ещё нет
+    expect(hasReconcileMode(snapshot)).toBe(false)
+    expect(hasReconcileMode(dbPath)).toBe(true)
     expect(statSync(snapshot).size).toBeGreaterThan(0)
     expect(readVersion(dbPath)).toBe(LATEST)
   })
@@ -279,10 +254,9 @@ describe('premigration snapshot', () => {
     expect(message).toMatch(/npm run backup/)
     expect(message).toContain(dbPath)
 
-    // база не тронута: версия та же, CHECK типа ещё про бонус ничего не знает,
-    // маркер на месте
+    // база не тронута: версия та же, колонки v35 ещё нет, маркер на месте
     expect(readVersion(dbPath)).toBe(LATEST - 1)
-    expect(typeCheckAllowsBonus(dbPath)).toBe(false)
+    expect(hasReconcileMode(dbPath)).toBe(false)
     expect(columnsOf(dbPath, 'transactions')).toContain('dest_amount')
     expect(markerRows(dbPath)).toBe(1)
     // соединение закрыто: временную папку можно удалить без ошибки

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runMigrationHooks } from './migrationHooks.js'
 
 const moduleRoot = dirname(fileURLToPath(import.meta.url)) // server/src or server/dist
 const projectRoot = join(moduleRoot, '..', '..')
@@ -611,6 +612,35 @@ const MIGRATIONS: string[] = [
   CREATE INDEX idx_transactions_room_date ON transactions(room_id, date);
   CREATE INDEX idx_transactions_destination ON transactions(destination_room_id);
   `,
+  // v35: explicit reconciliation scope per balance entry. Existing manual rows
+  // are conservatively marked legacy_day here; the one-time backfill pass in
+  // services/tournaments.ts promotes only legacy-flagged/window-clean rows to
+  // window and removes the pending marker. IF NOT EXISTS keeps partial migration
+  // fixtures that jump straight to a later version working.
+  `
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS balance_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    base_amount INTEGER,
+    base_tx_id INTEGER,
+    UNIQUE(room_id, date)
+  );
+  ALTER TABLE balance_entries ADD COLUMN reconcile_mode TEXT NOT NULL DEFAULT 'window' CHECK (reconcile_mode IN ('legacy_day', 'window'));
+  UPDATE balance_entries SET reconcile_mode = 'legacy_day' WHERE source = 'manual';
+  INSERT INTO settings (key, value, updated_at)
+  SELECT 'reconcile_mode_backfill_pending', '1', datetime('now')
+  WHERE EXISTS (SELECT 1 FROM balance_entries WHERE source = 'manual');
+  `,
 ]
 
 let dbInstance: DatabaseSync | undefined
@@ -725,6 +755,18 @@ export function runMigrations(db: DatabaseSync): void {
       db.exec('ROLLBACK')
       throw err
     }
+  }
+  // Data hooks are late-bound so db.ts stays free of service imports. They
+  // guard themselves with one-time markers (a fresh database is a no-op).
+  const previousDb = dbInstance
+  const previousClosed = dbClosed
+  dbInstance = db
+  dbClosed = false
+  try {
+    runMigrationHooks({ fromVersion: version, toVersion: MIGRATIONS.length })
+  } finally {
+    dbInstance = previousDb
+    dbClosed = previousClosed
   }
 }
 

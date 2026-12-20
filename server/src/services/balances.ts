@@ -5,6 +5,8 @@ import { getRoom, validateCurrency } from './rooms.js'
 import { convertCross, convertToUsd } from './rates/convert.js'
 import { reconcilePendingImports } from './pending.js'
 
+export type ReconcileMode = 'legacy_day' | 'window'
+
 export interface BalanceEntry {
   roomId: number
   roomName: string
@@ -12,6 +14,7 @@ export interface BalanceEntry {
   amount: number
   currency: string
   source: 'manual' | 'auto'
+  reconcileMode: ReconcileMode
 }
 
 interface BalanceRow {
@@ -21,6 +24,7 @@ interface BalanceRow {
   amount: number
   currency: string
   source: 'manual' | 'auto'
+  reconcile_mode: ReconcileMode
 }
 
 function mapRow(r: BalanceRow): BalanceEntry {
@@ -30,7 +34,8 @@ function mapRow(r: BalanceRow): BalanceEntry {
     date: r.date,
     amount: r.amount,
     currency: r.currency,
-    source: r.source
+    source: r.source,
+    reconcileMode: r.reconcile_mode
   }
 }
 
@@ -45,7 +50,10 @@ export function upsertBalance(roomId: number, date: string, amount: number, curr
         `INSERT INTO balance_entries (room_id, date, amount, currency, source)
          VALUES (?, ?, ?, ?, 'manual')
          ON CONFLICT(room_id, date) DO UPDATE SET
-           amount = excluded.amount, currency = excluded.currency, source = 'manual'`
+           amount = excluded.amount,
+           currency = excluded.currency,
+           reconcile_mode = CASE WHEN balance_entries.source = 'manual' THEN balance_entries.reconcile_mode ELSE 'window' END,
+           source = 'manual'`
       )
       .run(roomId, date, amount, ccy)
     reconcilePendingImports(roomId)
@@ -60,7 +68,8 @@ function requireRow(roomId: number, date: string, roomName: string): BalanceRow 
     date,
     amount: entryAmount(roomId, date),
     currency: entryCurrency(roomId, date),
-    source: entrySource(roomId, date)
+    source: entrySource(roomId, date),
+    reconcile_mode: entryReconcileMode(roomId, date)
   }
 }
 
@@ -86,11 +95,19 @@ function entrySource(roomId: number, date: string): 'manual' | 'auto' {
   return row.source
 }
 
+function entryReconcileMode(roomId: number, date: string): ReconcileMode {
+  const row = getDb().prepare('SELECT reconcile_mode FROM balance_entries WHERE room_id = ? AND date = ?').get(roomId, date) as
+    | { reconcile_mode: ReconcileMode }
+    | undefined
+  if (!row) throw new HttpError(404, 'Balance entry not found')
+  return row.reconcile_mode
+}
+
 /** Balance of a room exactly on a day. */
 export function getBalance(roomId: number, date: string): BalanceEntry | null {
   const row = getDb()
     .prepare(
-      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source
+      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source, b.reconcile_mode
        FROM balance_entries b JOIN rooms r ON r.id = b.room_id
        WHERE b.room_id = ? AND b.date = ?`
     )
@@ -102,7 +119,7 @@ export function getBalance(roomId: number, date: string): BalanceEntry | null {
 export function getBalanceBefore(roomId: number, date: string): BalanceEntry | null {
   const row = getDb()
     .prepare(
-      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source
+      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source, b.reconcile_mode
        FROM balance_entries b JOIN rooms r ON r.id = b.room_id
        WHERE b.room_id = ? AND b.date < ?
        ORDER BY b.date DESC LIMIT 1`
@@ -115,7 +132,7 @@ export function getBalanceBefore(roomId: number, date: string): BalanceEntry | n
 export function getLatestBalances(): BalanceEntry[] {
   const rows = getDb()
     .prepare(
-      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source
+      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source, b.reconcile_mode
        FROM balance_entries b
        JOIN rooms r ON r.id = b.room_id
        JOIN (SELECT room_id, MAX(date) AS max_date FROM balance_entries GROUP BY room_id) latest
@@ -131,7 +148,7 @@ export function listForDate(date: string): BalanceEntry[] {
   if (!isValidDayKey(date)) throw new HttpError(400, 'date: must be a valid YYYY-MM-DD day')
   const rows = getDb()
     .prepare(
-      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source
+      `SELECT b.room_id, r.name AS room_name, b.date, b.amount, b.currency, b.source, b.reconcile_mode
        FROM balance_entries b JOIN rooms r ON r.id = b.room_id
        WHERE b.date = ? ORDER BY r.name`
     )
@@ -165,11 +182,11 @@ export function flowsUsdRange(dateFrom: string, dateTo: string, roomIds?: number
  * balance is the measurement — otherwise a deposit made at a different rate
  * looks like poker profit/loss inside the window.
  */
-export function flowsNativeRange(dateFrom: string, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
+export function flowsNativeRange(dateFrom: string | null, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
   return flowsRange(dateFrom, dateTo, target, roomIds)
 }
 
-function flowsRange(dateFrom: string, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
+function flowsRange(dateFrom: string | null, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
   const db = getDb()
   const map = new Map<string, CashFlow>()
   const bucket = (roomId: number, date: string): CashFlow => {
@@ -182,85 +199,45 @@ function flowsRange(dateFrom: string, dateTo: string, target: string, roomIds?: 
     return flow
   }
 
-  const cashCurrency = new Map<number, string>()
-  for (const row of db.prepare('SELECT id, cash_currency FROM rooms').all() as unknown as { id: number; cash_currency: string }[]) {
-    cashCurrency.set(row.id, row.cash_currency)
+  const rangeParams: (string | number)[] = []
+  const dateSql = dateFrom === null ? (rangeParams.push(dateTo), 't.date <= ?') : (rangeParams.push(dateFrom, dateTo), 't.date >= ? AND t.date <= ?')
+  let roomSql = ''
+  if (roomIds && roomIds.length > 0) {
+    const marks = roomIds.map(() => '?').join(',')
+    roomSql = ` AND (t.room_id IN (${marks}) OR t.destination_room_id IN (${marks}))`
+    rangeParams.push(...roomIds, ...roomIds)
   }
-
-  const roomFilter = roomIds && roomIds.length > 0 ? ` AND room_id IN (${roomIds.map(() => '?').join(',')})` : ''
-  const destFilter = roomIds && roomIds.length > 0 ? ` AND destination_room_id IN (${roomIds.map(() => '?').join(',')})` : ''
-  const rangeParams: (string | number)[] = [dateFrom, dateTo]
-
-  const plain = db
+  const rows = db
     .prepare(
-      `SELECT room_id, date, amount, fee, currency, direction FROM transactions
-       WHERE date >= ? AND date <= ? AND type NOT IN ('transfer', 'casino', 'bonus')${roomFilter}`
+      `SELECT t.room_id, t.date, t.amount, t.fee, t.currency, t.direction, t.type,
+              t.destination_room_id, t.dest_amount, dr.cash_currency AS destination_currency
+       FROM transactions t
+       LEFT JOIN rooms dr ON dr.id = t.destination_room_id
+       WHERE ${dateSql} AND t.type IN ('deposit', 'withdraw', 'transfer')${roomSql}`
     )
-    .all(...rangeParams, ...(roomIds ?? [])) as unknown as {
-    room_id: number
-    date: string
-    amount: number
-    fee: number
-    currency: string
-    direction: 'in' | 'out'
-  }[]
-  for (const row of plain) {
-    const flow = bucket(row.room_id, row.date)
-    const value = convertCross(row.direction === 'in' ? row.amount : row.amount + row.fee, row.currency, target, row.date, row.room_id)
+    .all(...rangeParams) as unknown as (TxRow & { room_id: number })[]
+  const allowed = roomIds && roomIds.length > 0 ? new Set(roomIds) : null
+
+  const addLeg = (row: TxRow, roomId: number): void => {
+    if (allowed && !allowed.has(roomId)) return
+    const leg = transactionLeg(row, roomId)
+    if (leg === null) return
+    const flow = bucket(roomId, row.date)
+    const value = convertCross(leg.units, leg.currency, target, row.date, roomId)
     if (value === null) {
       flow.convertible = false
-      continue
+      return
     }
-    if (row.direction === 'in') flow.inUsd += value
-    else flow.outUsd += value
+    const magnitude = Math.abs(value)
+    if (value > 0) flow.inUsd += magnitude
+    else if (value < 0) flow.outUsd += magnitude
   }
 
-  const outgoing = db
-    .prepare(
-      `SELECT room_id, date, amount, fee, currency FROM transactions
-       WHERE date >= ? AND date <= ? AND type = 'transfer'${roomFilter}`
-    )
-    .all(...rangeParams, ...(roomIds ?? [])) as unknown as { room_id: number; date: string; amount: number; fee: number; currency: string }[]
-  for (const row of outgoing) {
-    const flow = bucket(row.room_id, row.date)
-    const value = convertCross(row.amount + row.fee, row.currency, target, row.date, row.room_id)
-    if (value === null) {
-      flow.convertible = false
-      continue
+  for (const row of rows) {
+    addLeg(row, row.room_id)
+    if (row.type === 'transfer' && row.destination_room_id !== null && row.destination_room_id !== row.room_id) {
+      addLeg(row, row.destination_room_id)
     }
-    flow.outUsd += value
-  }
-
-  const incoming = db
-    .prepare(
-      `SELECT destination_room_id AS room_id, date, amount, currency, dest_amount FROM transactions
-       WHERE date >= ? AND date <= ? AND type = 'transfer' AND destination_room_id IS NOT NULL${destFilter}`
-    )
-    .all(...rangeParams, ...(roomIds ?? [])) as unknown as {
-    room_id: number
-    date: string
-    amount: number
-    currency: string
-    dest_amount: number | null
-  }[]
-  for (const row of incoming) {
-    const flow = bucket(row.room_id, row.date)
-    const cash = cashCurrency.get(row.room_id)
-    if (cash === undefined) {
-      flow.convertible = false
-      continue
-    }
-    const destAmount = row.dest_amount ?? convertCross(row.amount, row.currency, cash, row.date, row.room_id)
-    if (destAmount === null) {
-      flow.convertible = false
-      continue
-    }
-    const value = convertCross(destAmount, cash, target, row.date, row.room_id)
-    if (value === null) {
-      flow.convertible = false
-      continue
-    }
-    flow.inUsd += value
   }
 
   return map
@@ -291,6 +268,7 @@ interface ManualRow {
 
 interface TxRow {
   id: number
+  room_id?: number
   date: string
   amount: number
   fee: number
@@ -300,6 +278,21 @@ interface TxRow {
   destination_room_id: number | null
   dest_amount: number | null
   destination_currency: string | null
+}
+
+/** One transaction leg as seen by `roomId`: units in the leg's own currency. */
+function transactionLeg(t: TxRow, roomId: number): { units: number; currency: string } | null {
+  const recipientLeg = t.type === 'transfer' && t.destination_room_id === roomId
+  if (recipientLeg) {
+    if (t.dest_amount !== null && t.destination_currency !== null) {
+      return { units: t.dest_amount, currency: t.destination_currency }
+    }
+    return { units: t.amount, currency: t.currency }
+  }
+  if (t.room_id !== undefined && t.room_id !== roomId) return null
+  if (t.type === 'casino' || t.type === 'bonus') return { units: t.amount, currency: t.currency }
+  const units = t.direction === 'in' ? t.amount : -(t.amount + t.fee)
+  return { units, currency: t.currency }
 }
 
 /**
@@ -316,18 +309,9 @@ function transactionEffect(
   targetCurrency: string,
   date: string
 ): number | null {
-  const recipientLeg = t.type === 'transfer' && t.destination_room_id === roomId
-  if (recipientLeg && t.dest_amount !== null && t.destination_currency !== null) {
-    return convertCross(t.dest_amount, t.destination_currency, targetCurrency, date, roomId)
-  }
-  const units = recipientLeg
-    ? t.amount
-    : t.type === 'casino' || t.type === 'bonus'
-      ? t.amount
-      : t.direction === 'in'
-        ? t.amount
-        : -(t.amount + t.fee)
-  return convertCross(units, t.currency, targetCurrency, date, roomId)
+  const leg = transactionLeg(t, roomId)
+  if (leg === null) return null
+  return convertCross(leg.units, leg.currency, targetCurrency, date, roomId)
 }
 
 /**

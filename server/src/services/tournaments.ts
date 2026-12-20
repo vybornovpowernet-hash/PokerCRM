@@ -1,4 +1,5 @@
 import { getDb, withTransaction } from '../db.js'
+import { registerMigrationHook } from '../migrationHooks.js'
 import { HttpError } from '../lib/errors.js'
 import { isValidDayKey, addDays } from '../lib/date.js'
 import { getRoom, validateCurrency } from './rooms.js'
@@ -489,13 +490,16 @@ export function previewDayReconcile(
   if (wouldReanchor) {
     const to = wouldReanchor.to
     const manual = getBalance(roomId, wouldReanchor.from)
-    const span = reconcileSpan(roomId, to, batchDates)
+    const mode = manual?.source === 'manual' ? manual.reconcileMode : 'window'
+    const span = reconcileSpan(roomId, to, batchDates, mode)
     const rows = previewWindowRows(roomId, span, to, date, deduped, cleaned)
     const facts = windowFacts(roomId, to, { span, entry: manual ? { ...manual, date: to } : null, rows })
     return { reconcile: reconcileFromFacts(room, to, facts), wouldReanchor }
   }
 
-  const span = reconcileSpan(roomId, date, deduped.map((r) => r.date))
+  const existing = getBalance(roomId, date)
+  const mode = existing?.source === 'manual' ? existing.reconcileMode : 'window'
+  const span = reconcileSpan(roomId, date, deduped.map((r) => r.date), mode)
   const rows = previewWindowRows(roomId, span, date, date, deduped, cleaned)
   const facts = windowFacts(roomId, date, { span, rows })
   return { reconcile: reconcileFromFacts(room, date, facts), wouldReanchor: null }
@@ -618,7 +622,12 @@ function reviseSystemWriteoffs(roomId: number, dates: string[]): void {
     writeoff_reason: string | null
     dest_amount: number | null
   }
+  const manualMode = db.prepare(
+    "SELECT reconcile_mode AS mode FROM balance_entries WHERE room_id = ? AND date = ? AND source = 'manual'"
+  )
   for (const date of [...new Set(dates)].sort()) {
+    const entry = manualMode.get(roomId, date) as { mode: string } | undefined
+    if (!entry || entry.mode !== 'window') continue
     const rows = select.all(roomId, date) as unknown as Snapshot[]
     if (rows.length === 0) continue
     for (const row of rows) remove.run(row.id)
@@ -642,13 +651,13 @@ function reviseSystemWriteoffs(roomId: number, dates: string[]): void {
 function writeoffDatesAfter(roomId: number, dates: string[]): string[] {
   const db = getDb()
   const nextManual = db.prepare(
-    "SELECT date FROM balance_entries WHERE room_id = ? AND source = 'manual' AND date > ? ORDER BY date LIMIT 1"
+    "SELECT date, reconcile_mode AS mode FROM balance_entries WHERE room_id = ? AND source = 'manual' AND date > ? ORDER BY date LIMIT 1"
   )
   const extra = new Set<string>()
   for (const changed of dates) {
-    const manual = nextManual.get(roomId, changed) as { date: string } | undefined
-    if (!manual) continue
-    const span = reconcileSpan(roomId, manual.date)
+    const manual = nextManual.get(roomId, changed) as { date: string; mode: string } | undefined
+    if (!manual || manual.mode !== 'window') continue
+    const span = reconcileSpan(roomId, manual.date, [], 'window')
     if (span.active && (span.from === null || changed > span.from)) extra.add(manual.date)
   }
   return [...extra]
@@ -892,3 +901,53 @@ export function revokeDiscrepancyAck(roomId: number, date: string): DayReconcile
   if (!deleteAck(roomId, date)) throw new HttpError(404, 'Принятое расхождение не найдено')
   return reconcileDay(roomId, date)
 }
+
+export const RECONCILE_MODE_BACKFILL_PENDING_KEY = 'reconcile_mode_backfill_pending'
+
+export interface ReconcileModeBackfillResult {
+  skipped: boolean
+  total: number
+  legacy: number
+  window: number
+}
+
+/**
+ * One-time v35 data pass for databases that already contain manual snapshots.
+ * v35 SQL marks every pre-existing manual row legacy_day and leaves a pending
+ * marker. This pass promotes a row to window only when the old single-day
+ * formula flagged it while the multi-day window reconciles cleanly; every other
+ * historical day is frozen in legacy_day. The marker is removed in the same
+ * transaction, so future starts (and future window entries) never re-run it.
+ */
+export function backfillReconcileModes(): ReconcileModeBackfillResult {
+  const db = getDb()
+  const hasPending = (): boolean =>
+    db.prepare('SELECT 1 FROM settings WHERE key = ?').get(RECONCILE_MODE_BACKFILL_PENDING_KEY) !== undefined
+  if (!hasPending()) return { skipped: true, total: 0, legacy: 0, window: 0 }
+  return withRateCache(() =>
+    withTransaction(() => {
+      if (!hasPending()) return { skipped: true, total: 0, legacy: 0, window: 0 }
+      const rows = db
+        .prepare("SELECT room_id, date FROM balance_entries WHERE source = 'manual' AND reconcile_mode = 'legacy_day' ORDER BY date, room_id")
+        .all() as unknown as { room_id: number; date: string }[]
+      const setMode = db.prepare("UPDATE balance_entries SET reconcile_mode = ? WHERE room_id = ? AND date = ? AND source = 'manual'")
+      let legacy = 0
+      let window = 0
+      for (const row of rows) {
+        const legacyRec = reconcileDay(row.room_id, row.date)
+        setMode.run('window', row.room_id, row.date)
+        const windowRec = reconcileDay(row.room_id, row.date)
+        const finalMode = !legacyRec.flagged ? 'legacy_day' : !windowRec.flagged ? 'window' : 'legacy_day'
+        setMode.run(finalMode, row.room_id, row.date)
+        if (finalMode === 'legacy_day') legacy += 1
+        else window += 1
+      }
+      db.prepare('DELETE FROM settings WHERE key = ?').run(RECONCILE_MODE_BACKFILL_PENDING_KEY)
+      return { skipped: false, total: rows.length, legacy, window }
+    })
+  )
+}
+
+registerMigrationHook(() => {
+  backfillReconcileModes()
+})

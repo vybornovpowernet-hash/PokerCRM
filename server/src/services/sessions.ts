@@ -6,7 +6,7 @@ import { convertCross, convertToUsd, withRateCache } from './rates/convert.js'
 import { tournamentProfitUsd } from './tournamentProfit.js'
 import type { TournamentProfitRow } from './tournamentProfit.js'
 import { acksInRange, getAck } from './reconcileAcks.js'
-import type { BalanceEntry, CashFlow } from './balances.js'
+import type { BalanceEntry, CashFlow, ReconcileMode } from './balances.js'
 
 export interface RoomProfit {
   roomId: number
@@ -152,58 +152,42 @@ function lastManualDateBefore(roomId: number, date: string): string | null {
 }
 
 /**
- * A hidden bonus-only day may anchor the next session (its auto entry already
- * carries the credit), but only when nothing gamed between the last manual
- * snapshot and that bonus — otherwise the bonus day would slice a real
- * tournament/casino span in half. Draft rows count as gaming for previews.
+ * Is there a tournament on a non-manual day strictly between the previous
+ * manual anchor and `date`? Only those days need a multi-day window: auto
+ * entries already carry all deposits, withdrawals, fees, casino and bonus
+ * effects, so without an unmeasured tournament day the plain single-day
+ * formula anchored at the previous entry is exact.
  */
-function bonusAnchorBefore(roomId: number, date: string, draftDates: readonly string[]): string | null {
+function hasIntermediateTournament(roomId: number, anchor: string | null, date: string): boolean {
   const db = getDb()
-  const bonuses = db
-    .prepare("SELECT DISTINCT date FROM transactions WHERE room_id = ? AND type = 'bonus' AND date < ? ORDER BY date DESC")
-    .all(roomId, date) as unknown as { date: string }[]
-  const sameDayGaming = db.prepare(
-    `SELECT 1 FROM tournaments WHERE room_id = ? AND date = ?
-     UNION ALL
-     SELECT 1 FROM transactions WHERE room_id = ? AND date = ? AND type = 'casino'
-     LIMIT 1`
-  )
-  const gamingBetween = db.prepare(
-    `SELECT 1 FROM tournaments WHERE room_id = ? AND date > ? AND date < ?
-     UNION ALL
-     SELECT 1 FROM transactions WHERE room_id = ? AND type = 'casino' AND date > ? AND date < ?
-     LIMIT 1`
-  )
-  for (const { date: bonusDate } of bonuses) {
-    if (draftDates.includes(bonusDate)) continue
-    if (sameDayGaming.get(roomId, bonusDate, roomId, bonusDate)) continue
-    const manual = lastManualDateBefore(roomId, bonusDate)
-    const start = manual ?? ''
-    if (gamingBetween.get(roomId, start, bonusDate, roomId, start, bonusDate)) continue
-    if (draftDates.some((d) => d < bonusDate && (manual === null || d > manual))) continue
-    return bonusDate
-  }
-  return null
+  const sql = `SELECT 1 FROM tournaments t
+    WHERE t.room_id = ? AND t.date < ? ${anchor === null ? '' : 'AND t.date > ?'}
+      AND NOT EXISTS (
+        SELECT 1 FROM balance_entries b
+        WHERE b.room_id = t.room_id AND b.date = t.date AND b.source = 'manual'
+      )
+    LIMIT 1`
+  const row = anchor === null ? db.prepare(sql).get(roomId, date) : db.prepare(sql).get(roomId, date, anchor)
+  return row !== undefined
 }
 
-export function reconcileSpan(roomId: number, date: string, draftDates: readonly string[] = []): ReconcileSpan {
+export function reconcileSpan(
+  roomId: number,
+  date: string,
+  draftDates: readonly string[] = [],
+  modeOverride?: ReconcileMode
+): ReconcileSpan {
   const prev = getBalanceBefore(roomId, date)
-  if (!prev || prev.source === 'manual') {
-    const anchorFrom = prev?.date ?? null
-    // An unsaved draft tournament strictly between the last manual anchor and
-    // the measured day will create an auto entry on save; the preview must
-    // already see the same multi-day window the save will measure.
-    const draftInside = draftDates.some((d) => d < date && (anchorFrom === null || d > anchorFrom))
-    return { active: draftInside, from: anchorFrom, to: date }
+  const entry = getBalance(roomId, date)
+  const mode = modeOverride ?? (entry?.source === 'manual' ? entry.reconcileMode : 'window')
+  if (mode === 'legacy_day') return { active: false, from: prev?.date ?? null, to: date }
+
+  const anchor = lastManualDateBefore(roomId, date)
+  const draftInside = draftDates.some((d) => d < date && (anchor === null || d > anchor))
+  if (!draftInside && !hasIntermediateTournament(roomId, anchor, date)) {
+    return { active: false, from: prev?.date ?? null, to: date }
   }
-  const manualDate = lastManualDateBefore(roomId, date)
-  const bonusDate = bonusAnchorBefore(roomId, date, draftDates)
-  const from =
-    [manualDate, bonusDate]
-      .filter((d): d is string => d !== null)
-      .sort()
-      .at(-1) ?? null
-  return { active: true, from, to: date }
+  return { active: true, from: anchor, to: date }
 }
 
 /** The balance anchor a multi-day span is measured from (null before the first snapshot). */
@@ -211,7 +195,7 @@ export function anchorBalanceAt(roomId: number, date: string | null): BalanceEnt
   if (date === null) return null
   return (getDb()
     .prepare(
-      `SELECT b.room_id AS roomId, r.name AS roomName, b.date, b.amount, b.currency, b.source
+      `SELECT b.room_id AS roomId, r.name AS roomName, b.date, b.amount, b.currency, b.source, b.reconcile_mode AS reconcileMode
        FROM balance_entries b JOIN rooms r ON r.id = b.room_id
        WHERE b.room_id = ? AND b.date = ?`
     )
@@ -242,7 +226,7 @@ function totalAt(
  * an earlier day from masquerading as a rate-driven profit inside the window.
  */
 export function windowFlows(roomId: number, span: ReconcileSpan, target: string, date: string): CashFlow {
-  const start = span.active ? (span.from === null ? date : addDays(span.from, 1)) : date
+  const start = span.active ? (span.from === null ? null : addDays(span.from, 1)) : date
   let inUnits = 0
   let outUnits = 0
   let convertible = true
@@ -278,34 +262,60 @@ export interface WindowFacts {
 export function windowFacts(
   roomId: number,
   date: string,
-  override: { span?: ReconcileSpan; entry?: BalanceEntry | null; rows?: TournamentProfitRow[] } = {}
+  override: { span?: ReconcileSpan; entry?: BalanceEntry | null; rows?: TournamentProfitRow[]; draftDates?: readonly string[] } = {}
 ): WindowFacts {
-  const span = override.span ?? reconcileSpan(roomId, date)
   const entry = override.entry !== undefined ? override.entry : getBalance(roomId, date)
+  const mode: ReconcileMode = entry?.source === 'manual' ? entry.reconcileMode : 'window'
+  const rawSpan = override.span ?? reconcileSpan(roomId, date, override.draftDates ?? [], mode)
+  const span: ReconcileSpan = mode === 'legacy_day' ? { active: false, from: rawSpan.from, to: date } : rawSpan
+
+  if (!span.active) {
+    // Legacy days and ordinary single-day days use the old formula byte-for-byte:
+    // previous entry delta, day flows, day tournaments/casino/bonus.
+    const rows: TournamentProfitRow[] = (
+      override.rows ??
+      (
+        getDb()
+          .prepare('SELECT room_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND date = ? ORDER BY date, id')
+          .all(roomId, date) as unknown as {
+          room_id: number
+          date: string
+          buyin: number
+          result: number
+          currency: string
+        }[]
+      ).map((r) => ({ roomId: r.room_id, date: r.date, buyin: r.buyin, result: r.result, currency: r.currency }))
+    ).filter((r) => r.date === date)
+    const profit = entry === null ? null : computeRoomProfit(entry)
+    return {
+      span,
+      profit,
+      rows,
+      tournamentUsd: tournamentProfitUsd(rows),
+      casinoUsd: profit ? profit.casinoUsd : signedUsdFor('casino', roomId, date),
+      bonusUsd: profit ? profit.bonusUsd : signedUsdFor('bonus', roomId, date),
+      ackRemainder: getAck(roomId, date)?.remainderUsd ?? null
+    }
+  }
+
   const target = entry?.currency ?? getBalance(roomId, date)?.currency ?? 'USD'
-
-  const bounds = span.active
-    ? span.from === null
-      ? { where: 'date <= ?', params: [date] }
-      : { where: 'date > ? AND date <= ?', params: [span.from, date] }
-    : { where: 'date = ?', params: [date] }
-
+  const bounds = span.from === null
+    ? { where: 'date <= ?', params: [date] }
+    : { where: 'date > ? AND date <= ?', params: [span.from, date] }
   const rows: TournamentProfitRow[] = (override.rows ?? (
     getDb()
       .prepare(
         `SELECT room_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND ${bounds.where} ORDER BY date, id`
       )
       .all(roomId, ...bounds.params) as unknown as {
-        room_id: number; date: string; buyin: number; result: number; currency: string
+        room_id: number
+        date: string
+        buyin: number
+        result: number
+        currency: string
       }[]
   ).map((r) => ({ roomId: r.room_id, date: r.date, buyin: r.buyin, result: r.result, currency: r.currency })))
-    .filter((r) =>
-      span.active
-        ? span.from === null
-          ? r.date <= date
-          : r.date > span.from && r.date <= date
-        : r.date === date
-    )
+    .filter((r) => (span.from === null ? r.date <= date : r.date > span.from && r.date <= date))
 
   const signed = (type: 'casino' | 'bonus'): number => {
     const found = getDb()
@@ -323,20 +333,17 @@ export function windowFacts(
   const casinoUsd = signed('casino')
   const bonusUsd = signed('bonus')
   const ackRemainder = getAck(roomId, date)?.remainderUsd ?? null
-  const profit =
-    entry === null
-      ? null
-      : span.active
-        ? buildRoomProfit(
-            entry,
-            anchorBalanceAt(roomId, span.from),
-            windowFlows(roomId, span, entry.currency, date),
-            casinoUsd,
-            bonusUsd,
-            tournamentUsd,
-            ackRemainder
-          )
-        : computeRoomProfit(entry)
+  const profit = entry === null
+    ? null
+    : buildRoomProfit(
+        entry,
+        anchorBalanceAt(roomId, span.from),
+        windowFlows(roomId, span, entry.currency, date),
+        casinoUsd,
+        bonusUsd,
+        tournamentUsd,
+        ackRemainder
+      )
 
   return {
     span,
@@ -398,7 +405,7 @@ export function sessionsInRange(dateFrom: string, dateTo: string): SessionDay[] 
   return withRateCache(() => {
     const entries = getDb()
       .prepare(
-        `SELECT b.room_id AS roomId, r.name AS roomName, b.date, b.amount, b.currency, b.source
+        `SELECT b.room_id AS roomId, r.name AS roomName, b.date, b.amount, b.currency, b.source, b.reconcile_mode AS reconcileMode
          FROM balance_entries b JOIN rooms r ON r.id = b.room_id
          WHERE b.date >= ? AND b.date <= ?
          ORDER BY b.date, r.name`
@@ -467,7 +474,7 @@ export function sessionsInRange(dateFrom: string, dateTo: string): SessionDay[] 
       // single-day casino figure and report a discrepancy the popup does not.
       // Intermediate auto days keep their day-only zero profit; no window total
       // is ever added to them, so the period total cannot be double counted.
-      const span = entry.source === 'manual' ? reconcileSpan(entry.roomId, entry.date) : null
+      const span = entry.source === 'manual' ? reconcileSpan(entry.roomId, entry.date, [], entry.reconcileMode) : null
       const facts = span?.active ? windowFacts(entry.roomId, entry.date, { span, entry }) : null
       const profit = facts
         ? facts.profit ?? buildRoomProfit(entry, prev, flow, 0, 0, 0, null)
