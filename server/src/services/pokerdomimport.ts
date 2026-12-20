@@ -70,15 +70,43 @@ function parseRussianDate(line: string): RussianDate | null {
 }
 
 /**
- * A year-less report date: take the current year and roll it back one when the
- * candidate day is still ahead of us (importing "31 дек." on 1 января). Reports
- * older than a year are indistinguishable and stay in the current year.
+ * A year-less report date. The first block follows the old rule — current year,
+ * rolled back when the day is still ahead of us (a "31 дек." archive imported on
+ * 1 января). Later blocks follow the previous block instead: a report can cross
+ * New Year, and "01 янв." after "31 дек." is next year even when today is the
+ * 31st. Reports older than a year remain indistinguishable and keep the year
+ * implied by the sequence.
  */
-function reportDayKey(month: number, day: number, today: string): string {
-  const year = Number(today.slice(0, 4))
+function reportDayKey(month: number, day: number, today: string, previousKey: string | null): string {
   const key = (y: number) => `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-  const candidate = key(year)
-  return candidate > today ? key(year - 1) : candidate
+  const year = Number(today.slice(0, 4))
+  if (previousKey === null) {
+    const candidate = key(year)
+    return candidate > today ? key(year - 1) : candidate
+  }
+  const prevYear = Number(previousKey.slice(0, 4))
+  const stamp = (value: string) => Date.parse(`${value}T00:00:00Z`)
+  const prevStamp = stamp(previousKey)
+  let best: string | null = null
+  let bestGap = Number.POSITIVE_INFINITY
+  for (const candidate of [key(prevYear - 1), key(prevYear), key(prevYear + 1)]) {
+    if (!isValidDayKey(candidate)) continue
+    const gap = stamp(candidate) - prevStamp
+    if (gap >= 0 && gap < bestGap) {
+      best = candidate
+      bestGap = gap
+    }
+  }
+  if (best !== null) return best
+  for (const candidate of [key(prevYear - 1), key(prevYear), key(prevYear + 1)]) {
+    if (!isValidDayKey(candidate)) continue
+    const gap = Math.abs(stamp(candidate) - prevStamp)
+    if (gap < bestGap) {
+      best = candidate
+      bestGap = gap
+    }
+  }
+  return best ?? key(prevYear)
 }
 
 function parseRubAmount(text: string): number | null {
@@ -103,7 +131,7 @@ export function numericHash(str: string): number {
   return n === 0 ? 1 : n
 }
 
-function parseOneBlock(lines: string[], dayStartHour: number, today: string): ParsedPokerDomTournament {
+function parseOneBlock(lines: string[], dayStartHour: number, reportDate: string): ParsedPokerDomTournament {
   if (lines.length < 5) throw new PokerDomParseError('слишком мало строк')
 
   const parsedDate = parseRussianDate(lines[0]!)
@@ -112,7 +140,6 @@ function parseOneBlock(lines: string[], dayStartHour: number, today: string): Pa
 
   // 31 апреля parses as a number but is not a real day: fail this block instead
   // of persisting a date that no rollup can bucket.
-  const reportDate = reportDayKey(parsedDate.month, parsedDate.day, today)
   if (!isValidDayKey(reportDate)) throw new PokerDomParseError(`некорректная дата: "${lines[0]}"`)
 
   const name = lines[1]?.trim()
@@ -200,9 +227,15 @@ export function parsePokerDomText(
 
   const tournaments: ParsedPokerDomTournament[] = []
   const failed: PokerDomImportFailure[] = []
+  let previousReportDate: string | null = null
   for (const block of blocks) {
     try {
-      tournaments.push(parseOneBlock(block, dayStartHour, today))
+      const parsedDate = parseRussianDate(block[0] ?? '')
+      if (!parsedDate) throw new PokerDomParseError(`не распознана дата: "${block[0]}"`)
+      const reportDate = reportDayKey(parsedDate.month, parsedDate.day, today, previousReportDate)
+      if (!isValidDayKey(reportDate)) throw new PokerDomParseError(`некорректная дата: "${block[0]}"`)
+      previousReportDate = reportDate
+      tournaments.push(parseOneBlock(block, dayStartHour, reportDate))
     } catch (e) {
       failed.push({ block: block.join(' | '), error: e instanceof Error ? e.message : String(e) })
     }

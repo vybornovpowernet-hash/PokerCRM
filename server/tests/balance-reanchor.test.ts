@@ -157,6 +157,7 @@ describe('Re-anchor balance to import dates on save', () => {
     const casino = getDb()
       .prepare("SELECT amount FROM transactions WHERE room_id = ? AND date = ? AND type = 'casino'")
       .all(room, '2026-09-20') as unknown as { amount: number }[]
-    expect(casino).toEqual([{ amount: 200_00 }])
+    // Window (09-10, 09-20]: S = 200.00, the 09-15 import already explains +50.00
+    expect(casino).toEqual([{ amount: 150_00 }])
   })
 })

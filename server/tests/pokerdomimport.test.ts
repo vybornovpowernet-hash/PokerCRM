@@ -267,6 +267,17 @@ describe('report year resolution (report dates carry no year)', () => {
     const { tournaments } = parsePokerDomText(DECEMBER, 'RUB', 0, '2027-12-31')
     expect(tournaments[0]!.date).toBe('2027-12-31')
   })
+
+  it('resolves the year sequentially across a New Year boundary inside one report', () => {
+    const text = [
+      DECEMBER,
+      '',
+      JANUARY
+    ].join('\n')
+    const { tournaments, failed } = parsePokerDomText(text, 'RUB', 0, '2026-12-31')
+    expect(failed).toEqual([])
+    expect(tournaments.map((t) => t.date)).toEqual(['2026-12-31', '2027-01-01'])
+  })
 })
 
 describe('date validation and time extraction', () => {

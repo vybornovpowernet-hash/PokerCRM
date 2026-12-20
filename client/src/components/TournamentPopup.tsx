@@ -60,25 +60,15 @@ const toImportEntry = (r: { tournamentId: number; name: string | null; date: str
 
 const toRow = (buyin: number, result: number): RowDraft => ({ id: crypto.randomUUID(), buyin: formatUnits(buyin), result: formatUnits(result) })
 
-/**
- * Content identity of an imported tournament. Rows loaded from the DB carry the
- * id they were stored with, and the PokerDom id algorithm changed (32-bit → 53-bit),
- * so a freshly parsed report no longer matches them by id — the numbers still do.
- * Used to keep an already-loaded tournament from being added a second time.
- */
-const naturalKey = (t: { date: string; name: string | null; buyin: number; result: number; rank: number | null }): string =>
-  [t.date, t.name ?? '', t.buyin, t.result, t.rank ?? ''].join('|')
-
 export function TournamentPopup({ open, room, date, onClose, onChanged }: Props) {
   const [rows, setRows] = useState<RowDraft[]>([])
   const [imports, setImports] = useState<TournamentImportEntry[]>([])
   const [savedImportIds, setSavedImportIds] = useState<number[]>([])
-  const [removedImportIds, setRemovedImportIds] = useState<number[]>([])
-  const [savedImportKeys, setSavedImportKeys] = useState<string[]>([])
   const [archiveStats, setArchiveStats] = useState<ArchiveStats[]>([])
   const [textDraft, setTextDraft] = useState<string>('')
   const [textErrors, setTextErrors] = useState<TournamentImportFailure[]>([])
-  const [textParsedCount, setTextParsedCount] = useState(0)
+  const [textTotalParsed, setTextTotalParsed] = useState(0)
+  const [textLastAdded, setTextLastAdded] = useState(0)
   const [textBusy, setTextBusy] = useState(false)
   const [reconcile, setReconcile] = useState<DayReconcile | null>(null)
   const [wouldReanchor, setWouldReanchor] = useState<{ from: string; to: string } | null>(null)
@@ -100,19 +90,30 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
     }
   }, [])
 
+  const wasOpenRef = useRef(false)
+  const activeRoomRef = useRef<number | null>(null)
+
   useEffect(() => {
-    if (!open || !room) return
+    if (!open || !room) {
+      wasOpenRef.current = false
+      return
+    }
+    const reopen = !wasOpenRef.current || activeRoomRef.current !== room.id
+    wasOpenRef.current = true
+    activeRoomRef.current = room.id
+    // Changing the modal date while the popup is open must not wipe the pasted
+    // draft/accumulated imports; only a genuine reopen starts from scratch.
+    if (!reopen) return
     setError(null)
     setReconcile(null)
     setWouldReanchor(null)
     setImports([])
     setSavedImportIds([])
-    setRemovedImportIds([])
-    setSavedImportKeys([])
     setArchiveStats([])
     setTextDraft('')
     setTextErrors([])
-    setTextParsedCount(0)
+    setTextTotalParsed(0)
+    setTextLastAdded(0)
     setWriteoffChoice(false)
     setRows(Array.from({ length: NEW_ROWS_COUNT }, emptyRow))
     api.tournaments
@@ -122,14 +123,6 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
         if (saved.length === 0) return
         const manual = saved.filter((r) => r.tournamentId === null)
         const imported = saved.filter((r): r is TournamentRow & { tournamentId: number } => r.tournamentId !== null)
-        if (detectRoomTemplate(room.name) === 'pokerdom') {
-          if (manual.length > 0 || imported.length > 0) {
-            setRows([...manual.map((r) => toRow(r.buyin, r.result)), ...imported.map((r) => toRow(r.buyin, r.result)), emptyRow()])
-            setRemovedImportIds(imported.map((r) => r.tournamentId))
-            setSavedImportKeys(imported.map(naturalKey))
-          }
-          return
-        }
         if (imported.length > 0) {
           setImports(imported.map((r) => toImportEntry(r)))
           setSavedImportIds(imported.map((r) => r.tournamentId))
@@ -205,10 +198,9 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
         try {
           const res = await api.tournaments.importGg(roomId, file)
           if (!mountedRef.current) return
-          const skip = new Set(removedImportIds)
           setImports((prev) => {
             const seen = new Set(prev.map((t) => t.tournamentId))
-            return [...prev, ...res.tournaments.filter((t) => !seen.has(t.tournamentId) && !skip.has(t.tournamentId))]
+            return [...prev, ...res.tournaments.filter((t) => !seen.has(t.tournamentId))]
           })
           setArchiveStats((prev) => [
             ...prev.filter((a) => a.fileName !== file.name),
@@ -233,12 +225,10 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
     busyRef.current = true
     setError(null)
     setTextErrors([])
-    setTextParsedCount(0)
     let text = textDraft.trim()
     if (text === '') {
       try {
         text = (await navigator.clipboard.readText()).trim()
-        if (mountedRef.current) setTextDraft(text)
       } catch {
         text = ''
       }
@@ -252,18 +242,20 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
     try {
       const res = await api.tournaments.importPokerDom(roomId, text)
       if (!mountedRef.current) return
-      setTextParsedCount(res.successfullyParsed)
       if (res.tournaments.length === 0) {
         setTextErrors([{ source: '', error: FORMAT_ERROR }])
         return
       }
-      const skip = new Set(removedImportIds)
-      const skipKeys = new Set(savedImportKeys)
+      const seen = new Set(imports.map((t) => t.tournamentId))
+      const added = res.tournaments.filter((t) => !seen.has(t.tournamentId))
       setImports((prev) => {
-        const seen = new Set(prev.map((t) => t.tournamentId))
-        return [...prev, ...res.tournaments.filter((t) => !seen.has(t.tournamentId) && !skip.has(t.tournamentId) && !skipKeys.has(naturalKey(t)))]
+        const current = new Set(prev.map((t) => t.tournamentId))
+        return [...prev, ...added.filter((t) => !current.has(t.tournamentId))]
       })
+      setTextTotalParsed((prev) => prev + res.successfullyParsed)
+      setTextLastAdded(added.length)
       setTextErrors(res.failures)
+      setTextDraft('')
     } catch (e) {
       if (mountedRef.current) {
         const serverMsg = e instanceof Error ? e.message : ''
@@ -333,7 +325,7 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
     setError(null)
     setBusy(true)
     try {
-      await api.tournaments.save(roomId, date, collectLines(), imports, removedImportIds)
+      await api.tournaments.save(roomId, date, collectLines(), imports, [])
       if (mountedRef.current) {
         onChanged()
         onClose()
@@ -361,7 +353,7 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
         date,
         collectLines(),
         imports,
-        removedImportIds,
+        [],
         action === 'writeoff' ? reason : null
       )
       if (!mountedRef.current) return
@@ -544,8 +536,11 @@ export function TournamentPopup({ open, room, date, onClose, onChanged }: Props)
             placeholder={'Вставьте текст отчёта PokerDom, например:\n16 сент., 14:00\nСупер Прогрессивный Нокаут 30 000 р.\nБЛ Холдем\n500 р.\n500 р.\t13\t1 288,05 р.'}
           />
 
-          {textParsedCount > 0 && (
-            <p className="mt-2 text-sm text-emerald-300">Разобрано турниров: {textParsedCount}.</p>
+          {textTotalParsed > 0 && (
+            <p className="mt-2 text-sm text-emerald-300">
+              Разобрано всего: {textTotalParsed}.{' '}
+              {textLastAdded > 0 ? `Последняя вставка: +${textLastAdded}` : 'Все строки уже в списке.'}
+            </p>
           )}
 
           {textErrors.length > 0 && (

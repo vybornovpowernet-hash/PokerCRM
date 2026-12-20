@@ -254,9 +254,10 @@ describe('Bulk pipeline: balance and tournaments first, write-off last, all in o
     const bulk = await saveWithWriteoff(room, '2026-09-10', [ggImport('2026-09-09', 313_666_552, 50_00, 0)])
     expect(bulk.statusCode).toBe(200)
 
-    // no tournaments on the modal day → the whole session surplus is written off there
+    // The window (09-08, 09-10] measures S = 200.00 and includes the past
+    // import's −50.00 loss: R = 200 − (−50) = 250.00, booked on the modal day.
     expect(casinoRows(room, '2026-09-10')).toEqual([
-      { amount: 200_00, fee: 0, currency: 'USD', direction: 'in', comment: expect.stringContaining('Авто-списание'), writeoff_reason: 'casino' }
+      { amount: 250_00, fee: 0, currency: 'USD', direction: 'in', comment: expect.stringContaining('Авто-списание'), writeoff_reason: 'casino' }
     ])
     // «Списать» pins the balance to the day it closes: the re-anchor is refused
     // when it would pull the snapshot onto a different (imported) day

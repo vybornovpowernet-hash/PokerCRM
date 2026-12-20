@@ -156,6 +156,20 @@ const EMPTY_FLOW: CashFlow = { inUsd: 0, outUsd: 0, convertible: true }
  * Casino rows are gaming P&L, not external flows, so they are skipped here.
  */
 export function flowsUsdRange(dateFrom: string, dateTo: string, roomIds?: number[]): Map<string, CashFlow> {
+  return flowsRange(dateFrom, dateTo, 'USD', roomIds)
+}
+
+/**
+ * The same external flows expressed in `target` currency instead of USD. A
+ * multi-day reconcile converts the summed native units once, at the day whose
+ * balance is the measurement — otherwise a deposit made at a different rate
+ * looks like poker profit/loss inside the window.
+ */
+export function flowsNativeRange(dateFrom: string, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
+  return flowsRange(dateFrom, dateTo, target, roomIds)
+}
+
+function flowsRange(dateFrom: string, dateTo: string, target: string, roomIds?: number[]): Map<string, CashFlow> {
   const db = getDb()
   const map = new Map<string, CashFlow>()
   const bucket = (roomId: number, date: string): CashFlow => {
@@ -192,7 +206,7 @@ export function flowsUsdRange(dateFrom: string, dateTo: string, roomIds?: number
   }[]
   for (const row of plain) {
     const flow = bucket(row.room_id, row.date)
-    const value = convertToUsd(row.direction === 'in' ? row.amount : row.amount + row.fee, row.currency, row.date, row.room_id)
+    const value = convertCross(row.direction === 'in' ? row.amount : row.amount + row.fee, row.currency, target, row.date, row.room_id)
     if (value === null) {
       flow.convertible = false
       continue
@@ -209,7 +223,7 @@ export function flowsUsdRange(dateFrom: string, dateTo: string, roomIds?: number
     .all(...rangeParams, ...(roomIds ?? [])) as unknown as { room_id: number; date: string; amount: number; fee: number; currency: string }[]
   for (const row of outgoing) {
     const flow = bucket(row.room_id, row.date)
-    const value = convertToUsd(row.amount + row.fee, row.currency, row.date, row.room_id)
+    const value = convertCross(row.amount + row.fee, row.currency, target, row.date, row.room_id)
     if (value === null) {
       flow.convertible = false
       continue
@@ -241,7 +255,7 @@ export function flowsUsdRange(dateFrom: string, dateTo: string, roomIds?: number
       flow.convertible = false
       continue
     }
-    const value = convertToUsd(destAmount, cash, row.date, row.room_id)
+    const value = convertCross(destAmount, cash, target, row.date, row.room_id)
     if (value === null) {
       flow.convertible = false
       continue

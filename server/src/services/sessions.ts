@@ -1,7 +1,7 @@
 import { HttpError } from '../lib/errors.js'
-import { isValidDayKey } from '../lib/date.js'
+import { addDays, isValidDayKey } from '../lib/date.js'
 import { getDb } from '../db.js'
-import { getBalance, getBalanceBefore, flowsUsdRange, roomFlowsUsd } from './balances.js'
+import { getBalance, getBalanceBefore, flowsNativeRange, flowsUsdRange, roomFlowsUsd } from './balances.js'
 import { convertCross, convertToUsd, withRateCache } from './rates/convert.js'
 import { tournamentProfitUsd } from './tournamentProfit.js'
 import type { TournamentProfitRow } from './tournamentProfit.js'
@@ -130,13 +130,192 @@ function tournamentProfitFor(roomId: number, date: string): number {
   )
 }
 
-/** Per-room day profit, all converted to USD. */
-export function computeRoomProfit(entry: BalanceEntry): RoomProfit {
-  const prev = getBalanceBefore(entry.roomId, entry.date)
+/**
+ * Which days a manual balance on `date` actually measures. When the immediately
+ * preceding balance entry is an interpolated carry-forward, the snapshot spans
+ * every day since the last *manual* anchor — not just its own calendar day.
+ * Comparing only that day's tournaments would report the earlier games as a
+ * phantom discrepancy. `from` is exclusive; an inactive span means a plain
+ * single-day reconcile and keeps the old behaviour byte-for-byte.
+ */
+export interface ReconcileSpan {
+  active: boolean
+  from: string | null
+  to: string
+}
+
+export function reconcileSpan(roomId: number, date: string): ReconcileSpan {
+  const prev = getBalanceBefore(roomId, date)
+  if (!prev || prev.source === 'manual') return { active: false, from: prev?.date ?? null, to: date }
+  // A hidden bonus-only day is a real checkpoint: its auto entry already
+  // carries the credit, so the next session measures from it and does not
+  // resurrect the bonus inside its own window.
+  const anchor = getDb()
+    .prepare(
+      `SELECT MAX(date) AS date FROM (
+         SELECT date FROM balance_entries WHERE room_id = ? AND date < ? AND source = 'manual'
+         UNION ALL
+         SELECT t.date FROM transactions t
+         WHERE t.room_id = ? AND t.type = 'bonus' AND t.date < ?
+           AND NOT EXISTS (SELECT 1 FROM tournaments tr WHERE tr.room_id = t.room_id AND tr.date = t.date)
+           AND NOT EXISTS (SELECT 1 FROM transactions c WHERE c.room_id = t.room_id AND c.date = t.date AND c.type = 'casino')
+       )`
+    )
+    .get(roomId, date, roomId, date) as { date: string | null }
+  return { active: true, from: anchor.date ?? null, to: date }
+}
+
+/** The balance anchor a multi-day span is measured from (null before the first snapshot). */
+export function anchorBalanceAt(roomId: number, date: string | null): BalanceEntry | null {
+  if (date === null) return null
+  return (getDb()
+    .prepare(
+      `SELECT b.room_id AS roomId, r.name AS roomName, b.date, b.amount, b.currency, b.source
+       FROM balance_entries b JOIN rooms r ON r.id = b.room_id
+       WHERE b.room_id = ? AND b.date = ?`
+    )
+    .get(roomId, date) as BalanceEntry | undefined) ?? null
+}
+
+/** Sum min units of rows that happened on their own days into the target
+ *  currency, then convert the total once at the measurement day's rate. Doing
+ *  it per row would bake an FX drift into the residual: 1000 ₽ on an 80₽ day
+ *  and 2000 ₽ on a 100₽ day are 3000 ₽ of real money, not $12.50 + $20. */
+function totalAt(
+  rows: readonly { amount: number; currency: string; date: string }[],
+  target: string,
+  date: string,
+  roomId: number
+): number {
+  let native = 0
+  for (const row of rows) {
+    const units = convertCross(row.amount, row.currency, target, row.date, roomId)
+    if (units !== null) native += units
+  }
+  return convertToUsd(native, target, date, roomId) ?? 0
+}
+
+/**
+ * External flows of the whole span measured by `date`, expressed in USD at that
+ * same day's rate. Summing native units first is what keeps a deposit booked on
+ * an earlier day from masquerading as a rate-driven profit inside the window.
+ */
+export function windowFlows(roomId: number, span: ReconcileSpan, target: string, date: string): CashFlow {
+  const start = span.active ? (span.from === null ? date : addDays(span.from, 1)) : date
+  let inUnits = 0
+  let outUnits = 0
+  let convertible = true
+  for (const flow of flowsNativeRange(start, date, target, [roomId]).values()) {
+    inUnits += flow.inUsd
+    outUnits += flow.outUsd
+    if (!flow.convertible) convertible = false
+  }
+  const inUsd = convertToUsd(inUnits, target, date, roomId)
+  const outUsd = convertToUsd(outUnits, target, date, roomId)
+  return { inUsd: inUsd ?? 0, outUsd: outUsd ?? 0, convertible: convertible && inUsd !== null && outUsd !== null }
+}
+
+export interface WindowFacts {
+  span: ReconcileSpan
+  profit: RoomProfit | null
+  rows: TournamentProfitRow[]
+  tournamentUsd: number
+  casinoUsd: number
+  bonusUsd: number
+  ackRemainder: number | null
+}
+
+/**
+ * The single source of truth for what a reconcile compares: the session profit
+ * of the measured day plus every tournament, casino row, room bonus and
+ * acknowledgement in the span that balance covers. `sessions.ts` (the «Сессии»
+ * tab) and `tournaments.ts` (popup preview, save, write-off, acknowledgement)
+ * both read this, so a period can never be reconciled differently in one tab
+ * than in another. Projected rows/session let a stateless preview model a save
+ * that has not landed yet.
+ */
+export function windowFacts(
+  roomId: number,
+  date: string,
+  override: { span?: ReconcileSpan; entry?: BalanceEntry | null; rows?: TournamentProfitRow[] } = {}
+): WindowFacts {
+  const span = override.span ?? reconcileSpan(roomId, date)
+  const entry = override.entry !== undefined ? override.entry : getBalance(roomId, date)
+  const target = entry?.currency ?? getBalance(roomId, date)?.currency ?? 'USD'
+
+  const bounds = span.active
+    ? span.from === null
+      ? { where: 'date <= ?', params: [date] }
+      : { where: 'date > ? AND date <= ?', params: [span.from, date] }
+    : { where: 'date = ?', params: [date] }
+
+  const rows: TournamentProfitRow[] = (override.rows ?? (
+    getDb()
+      .prepare(
+        `SELECT room_id, date, buyin, result, currency FROM tournaments WHERE room_id = ? AND ${bounds.where} ORDER BY date, id`
+      )
+      .all(roomId, ...bounds.params) as unknown as {
+        room_id: number; date: string; buyin: number; result: number; currency: string
+      }[]
+  ).map((r) => ({ roomId: r.room_id, date: r.date, buyin: r.buyin, result: r.result, currency: r.currency })))
+    .filter((r) =>
+      span.active
+        ? span.from === null
+          ? r.date <= date
+          : r.date > span.from && r.date <= date
+        : r.date === date
+    )
+
+  const signed = (type: 'casino' | 'bonus'): number => {
+    const found = getDb()
+      .prepare(`SELECT date, amount, currency FROM transactions WHERE room_id = ? AND type = ? AND ${bounds.where}`)
+      .all(roomId, type, ...bounds.params) as unknown as { date: string; amount: number; currency: string }[]
+    return totalAt(found, target, date, roomId)
+  }
+
+  const tournamentUsd = totalAt(
+    rows.map((r) => ({ amount: r.result - r.buyin, currency: r.currency, date: r.date })),
+    target,
+    date,
+    roomId
+  )
+  const casinoUsd = signed('casino')
+  const bonusUsd = signed('bonus')
+  const ackRemainder = getAck(roomId, date)?.remainderUsd ?? null
+  const profit =
+    entry === null
+      ? null
+      : span.active
+        ? buildRoomProfit(
+            entry,
+            anchorBalanceAt(roomId, span.from),
+            windowFlows(roomId, span, entry.currency, date),
+            casinoUsd,
+            bonusUsd,
+            tournamentUsd,
+            ackRemainder
+          )
+        : computeRoomProfit(entry)
+
+  return {
+    span,
+    profit,
+    rows,
+    tournamentUsd,
+    casinoUsd,
+    bonusUsd,
+    ackRemainder
+  }
+}
+
+/** Per-room day profit, all converted to USD. An explicit flow is used when a
+ *  multi-day window needs its flows converted at the measurement day instead. */
+export function computeRoomProfit(entry: BalanceEntry, flows?: CashFlow, prevOverride?: BalanceEntry | null): RoomProfit {
+  const prev = prevOverride === undefined ? getBalanceBefore(entry.roomId, entry.date) : prevOverride
   return buildRoomProfit(
     entry,
     prev,
-    roomFlowsUsd(entry.roomId, entry.date),
+    flows ?? roomFlowsUsd(entry.roomId, entry.date),
     signedUsdFor('casino', entry.roomId, entry.date),
     signedUsdFor('bonus', entry.roomId, entry.date),
     tournamentProfitFor(entry.roomId, entry.date),
@@ -241,15 +420,25 @@ export function sessionsInRange(dateFrom: string, dateTo: string): SessionDay[] 
       if (entry.source !== 'manual' && !gaming.has(`${entry.roomId}:${entry.date}`)) continue
       const flow = flows.get(`${entry.roomId}:${entry.date}`) ?? EMPTY_FLOW
       const key = `${entry.roomId}:${entry.date}`
-      const profit = buildRoomProfit(
-        entry,
-        prev,
-        flow,
-        casinoByKey.get(key) ?? 0,
-        bonusByKey.get(key) ?? 0,
-        tournamentProfitUsd(tournamentRowsByKey.get(key) ?? []),
-        acks.get(key) ?? null
-      )
+      // A manual snapshot taken after skipped days measures the whole span. Its
+      // casino/bonus/acknowledgement columns must be the span's too, otherwise
+      // «Сессии» would show the balance-derived period profit next to a
+      // single-day casino figure and report a discrepancy the popup does not.
+      // Intermediate auto days keep their day-only zero profit; no window total
+      // is ever added to them, so the period total cannot be double counted.
+      const span = entry.source === 'manual' ? reconcileSpan(entry.roomId, entry.date) : null
+      const facts = span?.active ? windowFacts(entry.roomId, entry.date, { span, entry }) : null
+      const profit = facts
+        ? facts.profit ?? buildRoomProfit(entry, prev, flow, 0, 0, 0, null)
+        : buildRoomProfit(
+            entry,
+            prev,
+            flow,
+            casinoByKey.get(key) ?? 0,
+            bonusByKey.get(key) ?? 0,
+            tournamentProfitUsd(tournamentRowsByKey.get(key) ?? []),
+            acks.get(key) ?? null
+          )
       const list = byDate.get(entry.date)
       if (list) list.push(profit)
       else byDate.set(entry.date, [profit])

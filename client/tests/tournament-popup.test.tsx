@@ -77,50 +77,43 @@ beforeEach(() => {
 })
 
 describe('TournamentPopup — PokerDom text-imported tournaments', () => {
-  it('loads hashed text tournaments of a PokerDom day into editable form rows', async () => {
-    mocks.list.mockResolvedValue([hashed({}), hashed({ buyin: 250_00, result: 50_00, tournamentId: 222 })])
-    renderPopup(pokerdom)
-
-    await waitFor(() => expect(shownForm('Бай-ин строки 1').value).toBe('500.00'))
-    expect(shownForm('Результат строки 1').value).toBe('1\u00A0288.05')
-    expect(shownForm('Бай-ин строки 2').value).toBe('250.00')
-    expect(shownForm('Результат строки 2').value).toBe('50.00')
-    // the empty trailing row is still there for adding more
-    expect(shownForm('Бай-ин строки 3').value).toBe('')
-    // no read-only import table for the converted rows
-    expect(screen.queryByText('Супер Прогрессивный Нокаут 30 000 р.')).toBeNull()
+  const parsed = (id: number, name: string, date = '2026-09-16') => ({
+    tournamentId: id,
+    name,
+    date,
+    buyin: 500_00,
+    result: 0,
+    rank: 9,
+    entrants: null,
+    currency: 'RUB'
   })
 
-  it('saves the converted rows as lines and releases their ids', async () => {
-    mocks.list.mockResolvedValue([hashed({}), hashed({ buyin: 250_00, result: 50_00, tournamentId: 222 })])
+  it('keeps saved PokerDom imports as imports (D6=B) and loads only manual rows into the grid', async () => {
+    mocks.list.mockResolvedValue([hashed({}), hashed({ id: 2, tournamentId: null, buyin: 250_00, result: 50_00 })])
     mocks.save.mockResolvedValue({ rows: [], reconcile: null, days: [] })
     const user = userEvent.setup()
     renderPopup(pokerdom)
 
-    await waitFor(() => expect(shownForm('Бай-ин строки 1').value).toBe('500.00'))
-    await user.click(screen.getByRole('button', { name: 'Сохранить' }))
+    expect(await screen.findByText('Супер Прогрессивный Нокаут 30 000 р.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Удалить турнир Супер Прогрессивный Нокаут 30 000 р.' })).toBeTruthy()
+    expect(shownForm('Бай-ин строки 1').value).toBe('250.00')
+    expect(shownForm('Бай-ин строки 2').value).toBe('')
 
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }))
     await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1))
     expect(mocks.save).toHaveBeenCalledWith(
       1,
       '2026-09-16',
-      [
-        { buyin: 50000, result: 128805, currency: 'RUB' },
-        { buyin: 25000, result: 5000, currency: 'RUB' }
-      ],
-      [],
-      [111, 222]
+      [{ buyin: 25000, result: 5000, currency: 'RUB' }],
+      [expect.objectContaining({ tournamentId: 111 })],
+      []
     )
   })
 
-  it('skips a re-parsed tournament already loaded as a row even when its id changed (32→53-bit)', async () => {
+  it('re-parsing a saved PokerDom import dedups by tournament id only (D4=B)', async () => {
     mocks.list.mockResolvedValue([hashed({ tournamentId: 111, name: 'Same MTT' })])
     mocks.importPokerDom.mockResolvedValue({
-      tournaments: [
-        // same numbers, but the id algorithm changed: legacy id 111 → a wide id
-        { tournamentId: 900111, name: 'Same MTT', date: '2026-09-16', buyin: 500_00, result: 128_805, rank: 13, entrants: null, currency: 'RUB' },
-        { tournamentId: 222, name: 'New MTT', date: '2026-09-16', buyin: 250_00, result: 0, rank: null, entrants: null, currency: 'RUB' }
-      ],
+      tournaments: [parsed(111, 'Same MTT'), parsed(900111, 'Same MTT')],
       successfullyParsed: 2,
       failures: [],
       totalSources: 2
@@ -128,34 +121,72 @@ describe('TournamentPopup — PokerDom text-imported tournaments', () => {
     const user = userEvent.setup()
     renderPopup(pokerdom)
 
-    await waitFor(() => expect(shownForm('Бай-ин строки 1').value).toBe('500.00'))
+    await screen.findByText('Same MTT')
     await user.type(screen.getByPlaceholderText(/Вставьте текст отчёта PokerDom/), 'ignored')
     await user.click(screen.getByRole('button', { name: 'Вставить и разобрать' }))
 
-    expect(await screen.findByText('New MTT')).toBeTruthy()
-    expect(screen.queryByText('Same MTT')).toBeNull()
-    expect(screen.getAllByText('2026-09-16')).toHaveLength(1)
+    await waitFor(() => expect(mocks.importPokerDom).toHaveBeenCalledTimes(1))
+    expect(screen.getAllByText('Same MTT')).toHaveLength(2)
+    expect(screen.getByText(/Последняя вставка: \+1/)).toBeTruthy()
   })
 
-  it('skips a re-parsed tournament whose id still matches a loaded row', async () => {
-    mocks.list.mockResolvedValue([hashed({ tournamentId: 111, name: 'Same MTT' })])
+  it('reads the clipboard on every click and accumulates tournaments inside one open popup', async () => {
+    const user = userEvent.setup()
+    const readText = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce('отчёт за день 1')
+      .mockResolvedValueOnce('отчёт за день 2')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } })
+    mocks.list.mockResolvedValue([])
+    mocks.importPokerDom
+      .mockResolvedValueOnce({ tournaments: [parsed(1, 'День 1')], successfullyParsed: 1, failures: [], totalSources: 1 })
+      .mockResolvedValueOnce({
+        tournaments: [parsed(2, 'День 2', '2026-09-17')],
+        successfullyParsed: 1,
+        failures: [],
+        totalSources: 1
+      })
+    renderPopup(pokerdom)
+    const button = screen.getByRole('button', { name: 'Вставить и разобрать' })
+    const textarea = screen.getByPlaceholderText(/Вставьте текст отчёта PokerDom/) as HTMLTextAreaElement
+
+    await user.click(button)
+    expect(await screen.findByText('День 1')).toBeTruthy()
+    expect(textarea.value).toBe('')
+
+    await user.click(button)
+    expect(await screen.findByText('День 2')).toBeTruthy()
+    expect(screen.getByText('День 1')).toBeTruthy()
+    expect(mocks.importPokerDom).toHaveBeenCalledTimes(2)
+    expect(mocks.importPokerDom.mock.calls[0]?.[1]).toBe('отчёт за день 1')
+    expect(mocks.importPokerDom.mock.calls[1]?.[1]).toBe('отчёт за день 2')
+    expect(screen.getByText(/Разобрано всего: 2/)).toBeTruthy()
+    expect(screen.getByText(/Последняя вставка: \+1/)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: /Удалить турнир День/ })).toHaveLength(2)
+  })
+
+  it('keeps the draft when the popup date prop changes but clears it on reopen', async () => {
+    mocks.list.mockResolvedValue([])
     mocks.importPokerDom.mockResolvedValue({
-      tournaments: [
-        { tournamentId: 111, name: 'Same MTT', date: '2026-09-16', buyin: 500_00, result: 128_805, rank: 13, entrants: null, currency: 'RUB' }
-      ],
+      tournaments: [parsed(1, 'День 1')],
       successfullyParsed: 1,
       failures: [],
       totalSources: 1
     })
     const user = userEvent.setup()
-    renderPopup(pokerdom)
-
-    await waitFor(() => expect(shownForm('Бай-ин строки 1').value).toBe('500.00'))
-    await user.type(screen.getByPlaceholderText(/Вставьте текст отчёта PokerDom/), 'ignored')
+    const { rerender } = render(
+      <TournamentPopup open room={pokerdom} date="2026-09-16" onClose={() => undefined} onChanged={() => undefined} />
+    )
+    await user.type(screen.getByPlaceholderText(/Вставьте текст отчёта PokerDom/), 'свой текст')
     await user.click(screen.getByRole('button', { name: 'Вставить и разобрать' }))
+    expect(await screen.findByText('День 1')).toBeTruthy()
 
-    await waitFor(() => expect(mocks.importPokerDom).toHaveBeenCalledTimes(1))
-    expect(screen.queryByText('Same MTT')).toBeNull()
+    rerender(<TournamentPopup open room={pokerdom} date="2026-09-17" onClose={() => undefined} onChanged={() => undefined} />)
+    await waitFor(() => expect(screen.getByText('День 1')).toBeTruthy())
+
+    rerender(<TournamentPopup open={false} room={pokerdom} date="2026-09-17" onClose={() => undefined} onChanged={() => undefined} />)
+    rerender(<TournamentPopup open room={pokerdom} date="2026-09-17" onClose={() => undefined} onChanged={() => undefined} />)
+    await waitFor(() => expect(screen.queryByText('День 1')).toBeNull())
   })
 })
 

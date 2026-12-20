@@ -292,7 +292,7 @@ describe('A write-off is an honest casino row, not a plug', () => {
     expect(balanceOf('2026-09-09')).toBe(100_00)
   })
 
-  it('re-opens when a retrospective tournament import explains part of it', async () => {
+  it('revises the system write-off row when a retrospective tournament import explains part of it', async () => {
     seedMixedLedger()
     await writeOff()
 
@@ -325,14 +325,15 @@ describe('A write-off is an honest casino row, not a plug', () => {
     const afterImport = await reconcile(room)
     expect(afterImport.tournamentProfitUsd).toBe(56_00)
     expect(afterImport.sessionProfitUsd).toBe(56_00)
-    expect(afterImport.casinoUsd).toBe(56_00)
-    expect(afterImport.remainderUsd).toBe(-56_00)
-    expect(afterImport.flagged).toBe(true)
+    // the old 76.00 write-off was reduced to the 20.00 nothing explains
+    expect(afterImport.casinoUsd).toBe(0)
+    expect(afterImport.remainderUsd).toBe(0)
+    expect(afterImport.flagged).toBe(false)
+    expect(casinoAmounts()).toEqual([-20_00, 20_00])
 
-    // re-closing cancels the over-attribution with its own row
+    // re-closing writes nothing new and leaves the revised row in place
     expect((await writeOff()).remainderUsd).toBe(0)
-    expect(casinoAmounts()).toEqual([-20_00, 76_00, -56_00])
-    expect((await reconcile(room)).casinoUsd).toBe(0)
+    expect(casinoAmounts()).toEqual([-20_00, 20_00])
     expect(balanceOf()).toBe(300_00)
   })
 

@@ -5,12 +5,11 @@ import { getRoom, validateCurrency } from './rooms.js'
 import { getBalance, getBalanceBefore, listForDate, upsertBalance, recomputeRoomBalances } from './balances.js'
 import { recordCasinoPnl } from './funds.js'
 import type { WriteoffReason } from './funds.js'
-import { computeRoomProfit, sessionRoomProfit } from './sessions.js'
-import type { RoomProfit } from './sessions.js'
-import { convertCross, convertToUsd, withRateCache } from './rates/convert.js'
+import { anchorBalanceAt, reconcileSpan, windowFacts } from './sessions.js'
+import type { WindowFacts } from './sessions.js'
+import { convertCross, withRateCache } from './rates/convert.js'
 import { pendingImportPairs, reconcilePendingImports, clearPendingImport } from './pending.js'
-import { tournamentProfitUsd } from './tournamentProfit.js'
-import { deleteAck, getAck, saveAck, validateAckNote } from './reconcileAcks.js'
+import { deleteAck, saveAck, validateAckNote } from './reconcileAcks.js'
 
 export { tournamentProfitUsd } from './tournamentProfit.js'
 
@@ -68,6 +67,11 @@ export interface DayReconcile {
   date: string
   roomId: number
   roomName: string
+  /** Last manual balance before this day (exclusive); present when the
+   *  snapshot covers several days because intermediate ones had no anchor. */
+  spanFrom: string | null
+  spanTo: string
+  multiDay: boolean
   sessionProfitUsd: number | null
   tournamentProfitUsd: number
   casinoUsd: number
@@ -312,58 +316,16 @@ export function listDayTournaments(roomId: number, date: string): TournamentRow[
 }
 
 /**
- * Знаковые строки рума за день, в USD: `casino` — результат игры, `bonus` —
- * начисление рума. Оба двигают баланс и оба не входят во внешние потоки, поэтому
- * в сверке дня у них свои члены: `R = S − T − X − B`.
+ * The `R = S − T − X − B` comparison. Every term comes from one window helper,
+ * so «Сессии», the popup preview, the save, the write-off and the acknowledgment
+ * all compare exactly the same numbers. An 'auto' entry is an interpolated
+ * carry-forward that replays deposits/casino/bonus but NOT tournament results,
+ * so a day without its own measured balance stays unreconcilable; it becomes
+ * comparable the moment `upsertBalance` flips it to 'manual'.
  */
-function signedTransactionsUsd(type: 'casino' | 'bonus', roomId: number, date: string): number {
-  const transactions = getDb()
-    .prepare('SELECT amount, currency FROM transactions WHERE type = ? AND room_id = ? AND date = ?')
-    .all(type, roomId, date) as unknown as { amount: number; currency: string }[]
-  let total = 0
-  for (const row of transactions) {
-    const usd = convertToUsd(row.amount, row.currency, date, roomId)
-    if (usd !== null) total += usd
-  }
-  return total
-}
-
-/**
- * Compare the balance-derived session profit against a set of tournament rows
- * (plus casino P&L and room bonuses). Flag when |remainder| exceeds 5% of the larger.
- *
- * A discrepancy is only meaningful against a balance the user actually
- * measured. An 'auto' entry is an interpolated carry-forward that replays
- * deposit/withdraw/casino/bonus but NOT tournament results, so `S = X + B` and
- * the residual collapses to `R ≡ −T` — a 100% phantom that no write-off can
- * honestly close (there is no measured balance to explain). Such a day reports
- * no remainder and no flag; it becomes comparable the moment a manual balance
- * is recorded for it (`upsertBalance` flips the entry to 'manual').
- *
- * `R = S − T − X − B` is plain ledger arithmetic with no special cases: closing a
- * day adds an ordinary casino transaction of exactly `R` (see
- * `applyWriteoff`), and any later change to the ledger — a retrospective
- * tournament import, a balance correction on this or another day — re-opens the
- * day with the part nothing explains. A write-off is a judgement about the data
- * of the day, and the ledger keeps it re-examinable instead of pinning it away.
- * The bonus term is what keeps a rakeback day from looking like a discrepancy:
- * the credit moved the balance, no tournament explains it, and it is not an
- * external deposit either — without `− B` the day would offer to "write off"
- * money the user actually won.
- */
-/** The `R = S − T − X − B` comparison — shared by the actual day and by previews
- *  that need a *projected* session (e.g. a balance re-anchored onto the
- *  import's day). The session is injected so a preview can reason about a
- *  state that does not exist in the DB yet. */
-function reconcileFromSession(
-  room: { id: number; name: string },
-  date: string,
-  rows: TournamentRow[],
-  session: RoomProfit | null,
-  casinoTxUsd: number,
-  bonusTxUsd: number
-): DayReconcile {
-  const tournamentProfitUsdValue = tournamentProfitUsd(rows)
+function reconcileFromFacts(room: { id: number; name: string }, date: string, facts: WindowFacts): DayReconcile {
+  const session = facts.profit
+  const tournamentProfitUsdValue = facts.tournamentUsd
 
   let remainderUsd: number | null = null
   let discrepancyPct: number | null = null
@@ -378,16 +340,13 @@ function reconcileFromSession(
   } else if (session.source === 'auto') {
     blank = 'нет ручного баланса за день — сверить не с чем, запиши его в «Балансах»'
   } else {
-    remainderUsd = session.profitUsd - tournamentProfitUsdValue - casinoTxUsd - bonusTxUsd
+    remainderUsd = session.profitUsd - tournamentProfitUsdValue - facts.casinoUsd - facts.bonusUsd
     const base = Math.max(Math.abs(session.profitUsd), Math.abs(tournamentProfitUsdValue), 1)
     discrepancyPct = Math.abs(remainderUsd) / base
     flagged = discrepancyPct > DISCREPANCY_THRESHOLD
-    // An acknowledgement only covers the exact residual the user saw. If the
-    // ledger moved since (balance edit, retrospective import, casino row), the
-    // stored number no longer matches and the day is flagged again — this is the
-    // guard against a "silent rot" of accepted discrepancies.
-    const ack = getAck(room.id, date)
-    if (ack !== null && ack.remainderUsd === remainderUsd) {
+    // An acknowledgement only covers the exact residual the user saw. Any later
+    // ledger change moves R and the day honestly reopens.
+    if (facts.ackRemainder !== null && facts.ackRemainder === remainderUsd) {
       acknowledged = true
       flagged = false
     }
@@ -397,10 +356,13 @@ function reconcileFromSession(
     date,
     roomId: room.id,
     roomName: room.name,
+    spanFrom: facts.span.active ? facts.span.from : null,
+    spanTo: facts.span.to,
+    multiDay: facts.span.active,
     sessionProfitUsd: session?.profitUsd ?? null,
     tournamentProfitUsd: tournamentProfitUsdValue,
-    casinoUsd: casinoTxUsd,
-    bonusUsd: bonusTxUsd,
+    casinoUsd: facts.casinoUsd,
+    bonusUsd: facts.bonusUsd,
     remainderUsd,
     discrepancyPct,
     flagged,
@@ -409,21 +371,15 @@ function reconcileFromSession(
   }
 }
 
-function computeReconcile(roomId: number, date: string, rows: TournamentRow[]): DayReconcile {
+function computeReconcile(roomId: number, date: string, rows?: TournamentRow[]): DayReconcile {
   const room = getRoom(roomId)
-  return reconcileFromSession(
-    room,
-    date,
-    rows,
-    sessionRoomProfit(roomId, date),
-    signedTransactionsUsd('casino', roomId, date),
-    signedTransactionsUsd('bonus', roomId, date)
-  )
+  const facts = windowFacts(roomId, date, rows === undefined ? {} : { rows })
+  return reconcileFromFacts(room, date, facts)
 }
 
 export function reconcileDay(roomId: number, date: string): DayReconcile {
   if (!isValidDayKey(date)) throw new HttpError(400, 'date: must be a valid YYYY-MM-DD day')
-  return computeReconcile(roomId, date, listDayTournaments(roomId, date))
+  return computeReconcile(roomId, date)
 }
 
 /**
@@ -491,20 +447,17 @@ export function previewDayReconcile(
   if (wouldReanchor) {
     const to = wouldReanchor.to
     const manual = getBalance(roomId, wouldReanchor.from)
-    const session = manual ? computeRoomProfit({ ...manual, date: to }) : null
-    const rows = deduped.filter((r) => r.date === to)
-    const reconcile = reconcileFromSession(
-      room,
-      to,
-      rows,
-      session,
-      signedTransactionsUsd('casino', roomId, to),
-      signedTransactionsUsd('bonus', roomId, to)
-    )
-    return { reconcile, wouldReanchor }
+    // After the move the snapshot sits on `to`; the span it measures is the one
+    // the old manual day measures today, with its end extended to `to`.
+    const span = { ...reconcileSpan(roomId, wouldReanchor.from), to }
+    const rows = [...deduped.filter((r) => r.date <= to), ...cleaned.filter((r) => r.date <= to)]
+    const facts = windowFacts(roomId, to, { span, entry: manual ? { ...manual, date: to } : null, rows })
+    return { reconcile: reconcileFromFacts(room, to, facts), wouldReanchor }
   }
 
-  const rows = [...deduped.filter((r) => r.date === date), ...cleaned]
+  // Imported rows keep their own start dates — the preview must see the whole
+  // window the future manual balance will measure, not just the modal day.
+  const rows = [...deduped, ...cleaned]
   return { reconcile: computeReconcile(roomId, date, rows), wouldReanchor: null }
 }
 
@@ -571,6 +524,71 @@ function reanchorBalanceToBatch(roomId: number, batchDates: string[], requireTo?
   db.prepare("UPDATE balance_entries SET date = ? WHERE room_id = ? AND date = ? AND source = 'manual'").run(move.to, roomId, move.from)
   recomputeRoomBalances(roomId)
   return move
+}
+
+/**
+ * A system write-off describes a residual, it is not a new fact. When a
+ * retrospective import changes the ledger that residual was measured against,
+ * the row has to be re-valued in place: keeping the old amount would double
+ * count (or under-count) money the new import already explains. The row is
+ * rewritten with plain SQL on purpose — the public transaction CRUD applies
+ * balance legs, and the measured snapshot must not move again.
+ */
+function reviseSystemWriteoffs(roomId: number, dates: string[]): void {
+  const db = getDb()
+  const select = db.prepare('SELECT * FROM transactions WHERE room_id = ? AND date = ? AND writeoff = 1 ORDER BY id')
+  const remove = db.prepare('DELETE FROM transactions WHERE id = ?')
+  const restore = db.prepare(
+    `INSERT INTO transactions
+       (id, room_id, type, amount, fee, currency, direction, counterpart, destination_room_id, date, comment, created_at, writeoff, writeoff_reason, dest_amount)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+  const restoreRow = (row: Snapshot, amount = row.amount, direction = row.direction) =>
+    restore.run(
+      row.id,
+      row.room_id,
+      row.type,
+      amount,
+      row.fee,
+      row.currency,
+      direction,
+      row.counterpart,
+      row.destination_room_id,
+      row.date,
+      row.comment,
+      row.created_at,
+      row.writeoff,
+      row.writeoff_reason,
+      row.dest_amount
+    )
+  interface Snapshot {
+    id: number
+    room_id: number
+    type: string
+    amount: number
+    fee: number
+    currency: string
+    direction: string
+    counterpart: string | null
+    destination_room_id: number | null
+    date: string
+    comment: string | null
+    created_at: string
+    writeoff: number
+    writeoff_reason: string | null
+    dest_amount: number | null
+  }
+  for (const date of [...new Set(dates)].sort()) {
+    const rows = select.all(roomId, date) as unknown as Snapshot[]
+    if (rows.length === 0) continue
+    for (const row of rows) remove.run(row.id)
+    const remainder = reconcileDay(roomId, date).remainderUsd
+    if (remainder === null || remainder === 0) {
+      if (remainder === null) for (const row of rows) restoreRow(row)
+      continue
+    }
+    restoreRow(rows[0]!, remainder, remainder < 0 ? 'out' : 'in')
+  }
 }
 
 export function saveDayBatch(
@@ -644,6 +662,8 @@ export function saveDayBatch(
       if (cleaned.length > 0) batchDates.push(modalDate)
       reanchored = reanchorBalanceToBatch(roomId, batchDates, options.writeoff ? modalDate : undefined)
     }
+    const revisedDates = [...affectedDates, ...(reanchored ? [reanchored.to] : [])]
+    reviseSystemWriteoffs(roomId, revisedDates)
     if (options.writeoff) {
       const reason = options.writeoffReason ?? 'casino'
       applyWriteoff(roomId, modalDate, reason, writeoffComment(reason, modalDate))
@@ -668,16 +688,18 @@ export function adjustBalanceToTournaments(roomId: number, date: string): DayRec
   getRoom(roomId)
   const current = getBalanceRow(roomId, date)
   if (!current) throw new HttpError(400, 'No balance recorded for this day')
-  const prev = getBalanceBefore(roomId, date)
 
-  const reconcile = reconcileDay(roomId, date)
+  const facts = windowFacts(roomId, date)
+  const reconcile = reconcileFromFacts(getRoom(roomId), date, facts)
   if (reconcile.blank || reconcile.remainderUsd === null || reconcile.sessionProfitUsd === null) {
     throw new HttpError(400, reconcile.blank ?? 'Cannot adjust balance: missing conversion data')
   }
 
   // sessionProfit = deltaUsd − (in − out)  →  deltaUsd_target = tournaments + casino + bonus + (in − out)
-  const session = sessionRoomProfit(roomId, date) as NonNullable<ReturnType<typeof sessionRoomProfit>>
-  const deltaUsdTarget = reconcile.tournamentProfitUsd + reconcile.casinoUsd + reconcile.bonusUsd + (session.flowInUsd - session.flowOutUsd)
+  const session = facts.profit
+  if (!session) throw new HttpError(400, 'Cannot adjust balance: missing session')
+  const deltaUsdTarget = facts.tournamentUsd + facts.casinoUsd + facts.bonusUsd + (session.flowInUsd - session.flowOutUsd)
+  const prev = facts.span.active ? anchorBalanceAt(roomId, facts.span.from) : getBalanceBefore(roomId, date)
   // Both operands must live in `current.currency` before they are added: min
   // units of different currencies are not comparable (a RUB kopeck is not a USD
   // cent), so a previous entry in another currency is converted the same way
